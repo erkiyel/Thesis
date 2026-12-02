@@ -1,0 +1,13 @@
+{
+  "checkedDate": "2026-12-02",
+  "sourceCommit": "6336ba94ac4cc549161f4dfafe8ecbd28b6f6080",
+  "python": "3.14.0",
+  "numpy": "2.5.3",
+  "xgboost": "3.4.1",
+  "openpyxl": "3.1.5",
+  "php": "8.2.12",
+  "node": "24.12.0",
+  "npm": "11.6.2",
+  "vite": "7.3.6",
+  "requirementsFile": "../requirements.txt"
+}

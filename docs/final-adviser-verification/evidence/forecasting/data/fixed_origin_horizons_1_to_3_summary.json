@@ -1,0 +1,166 @@
+{
+  "1": {
+    "folds": {
+      "xgboost": {
+        "count": 4,
+        "metrics": {
+          "mae": 655268.11,
+          "mape": 678.58,
+          "rmse": 863170.96,
+          "testObservations": 4
+        }
+      },
+      "random_forest": {
+        "count": 4,
+        "metrics": {
+          "mae": 691622.91,
+          "mape": 471.13,
+          "rmse": 816814.18,
+          "testObservations": 4
+        }
+      },
+      "linear_regression": {
+        "count": 4,
+        "metrics": {
+          "mae": 2708266.0,
+          "mape": 360.14,
+          "rmse": 4044555.44,
+          "testObservations": 4
+        }
+      },
+      "naive": {
+        "count": 4,
+        "metrics": {
+          "mae": 993538.25,
+          "mape": 685.18,
+          "rmse": 1097331.49,
+          "testObservations": 4
+        }
+      },
+      "moving_average_3": {
+        "count": 4,
+        "metrics": {
+          "mae": 872859.92,
+          "mape": 845.14,
+          "rmse": 1086252.97,
+          "testObservations": 4
+        }
+      }
+    },
+    "evaluationPeriods": [
+      "2026-05",
+      "2026-06",
+      "2026-07",
+      "2026-08"
+    ]
+  },
+  "2": {
+    "folds": {
+      "xgboost": {
+        "count": 2,
+        "metrics": {
+          "mae": 618762.38,
+          "mape": 679.59,
+          "rmse": 862493.49,
+          "testObservations": 4
+        }
+      },
+      "random_forest": {
+        "count": 2,
+        "metrics": {
+          "mae": 620894.79,
+          "mape": 539.84,
+          "rmse": 806975.38,
+          "testObservations": 4
+        }
+      },
+      "linear_regression": {
+        "count": 2,
+        "metrics": {
+          "mae": 851852.19,
+          "mape": 87.14,
+          "rmse": 1160957.23,
+          "testObservations": 4
+        }
+      },
+      "naive": {
+        "count": 2,
+        "metrics": {
+          "mae": 580707.0,
+          "mape": 455.97,
+          "rmse": 775350.4,
+          "testObservations": 4
+        }
+      },
+      "moving_average_3": {
+        "count": 2,
+        "metrics": {
+          "mae": 887072.62,
+          "mape": 892.79,
+          "rmse": 1105538.56,
+          "testObservations": 4
+        }
+      }
+    },
+    "evaluationPeriods": [
+      "2026-05",
+      "2026-06",
+      "2026-07",
+      "2026-08"
+    ]
+  },
+  "3": {
+    "folds": {
+      "xgboost": {
+        "count": 1,
+        "metrics": {
+          "mae": 560014.42,
+          "mape": 31.87,
+          "rmse": 830886.3,
+          "testObservations": 3
+        }
+      },
+      "random_forest": {
+        "count": 1,
+        "metrics": {
+          "mae": 557995.75,
+          "mape": 33.19,
+          "rmse": 816600.76,
+          "testObservations": 3
+        }
+      },
+      "linear_regression": {
+        "count": 1,
+        "metrics": {
+          "mae": 1123385.59,
+          "mape": 82.85,
+          "rmse": 1340385.4,
+          "testObservations": 3
+        }
+      },
+      "naive": {
+        "count": 1,
+        "metrics": {
+          "mae": 550441.67,
+          "mape": 31.81,
+          "rmse": 811808.42,
+          "testObservations": 3
+        }
+      },
+      "moving_average_3": {
+        "count": 1,
+        "metrics": {
+          "mae": 842965.37,
+          "mape": 58.87,
+          "rmse": 1070727.0,
+          "testObservations": 3
+        }
+      }
+    },
+    "evaluationPeriods": [
+      "2026-05",
+      "2026-06",
+      "2026-07"
+    ]
+  }
+}
