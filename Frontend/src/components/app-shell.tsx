@@ -3,6 +3,7 @@ import { Link, useLocation } from 'wouter';
 import {
   Archive,
   Building2,
+  ChartColumn,
   ChevronRight,
   CircleUserRound,
   Home,
@@ -63,6 +64,7 @@ export function AppShell({ role, title, eyebrow, children }: AppShellProps) {
     ...(isOperations ? [
       { href: `${basePath}/inventory`, label: 'Inventory', icon: Package, exact: false },
       { href: `${basePath}/orders`, label: 'Orders & tracking', icon: Truck, exact: false },
+      { href: `${basePath}/sales-reports`, label: 'Sales reports', icon: ChartColumn, exact: false },
       ...(isAdmin ? [{ href: `${basePath}/users`, label: 'User management', icon: ShieldCheck, exact: false }] : []),
     ] : [
       { href: `${basePath}/catalogue`, label: 'Orders / ordering', icon: ShoppingBag, exact: false },

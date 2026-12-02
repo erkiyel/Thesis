@@ -373,6 +373,7 @@ function medicineOutput(array $row): array {
         'isAvailable' => (bool)($row['is_available'] ?? $row['available'] ?? true),
         'imageUrl' => $row['image_url'] ?? null,
         'expirationDate' => $row['expiration_date'] ?? null,
+        'category' => $row['category'] ?? null,
         'createdAt' => $row['created_at'] ?? null,
         'updatedAt' => $row['updated_at'] ?? null,
     ];
@@ -579,8 +580,13 @@ function completedSystemSales(): array {
     return $sales;
 }
 
-function completedSystemRevenue(): array {
-    $orders = selectAllRows('orders', 'id,order_status,total_amount,created_at', 'order_status=eq.delivered&order=created_at.asc');
+function completedSystemRevenue(?DateTimeImmutable $start = null, ?DateTimeImmutable $end = null): array {
+    $query = 'order_status=eq.delivered&order=created_at.asc,id.asc';
+    if ($start !== null && $end !== null) {
+        $query .= '&created_at=gte.' . rawurlencode($start->format(DATE_ATOM))
+            . '&created_at=lt.' . rawurlencode($end->format(DATE_ATOM));
+    }
+    $orders = selectAllRows('orders', 'id,order_status,total_amount,created_at', $query);
     if (!$orders) return [];
     $byId = [];
     foreach ($orders as $order) $byId[(string)$order['id']] = $order;
@@ -594,7 +600,52 @@ function completedSystemRevenue(): array {
         'date' => $order['created_at'] ?? null,
         'salesAmount' => money($order['total_amount'] ?? 0),
         'source' => 'completed_system_order',
+        'systemOrderId' => (string)$order['id'],
     ], $accepted);
+}
+
+function systemSalesReport(string $period, DateTimeImmutable $date): array {
+    $start = match ($period) {
+        'daily' => $date,
+        'weekly' => $date->modify('monday this week'),
+        'monthly' => $date->modify('first day of this month'),
+        'yearly' => $date->setDate((int)$date->format('Y'), 1, 1),
+    };
+    $end = $start->modify(match ($period) {
+        'daily' => '+1 day',
+        'weekly' => '+1 week',
+        'monthly' => '+1 month',
+        'yearly' => '+1 year',
+    });
+    $step = $period === 'yearly' ? '+1 month' : '+1 day';
+    $keyFormat = $period === 'yearly' ? 'Y-m' : 'Y-m-d';
+    $buckets = [];
+    for ($bucket = $start; $bucket < $end; $bucket = $bucket->modify($step)) {
+        $buckets[$bucket->format($keyFormat)] = [
+            'date' => $bucket->format('Y-m-d'), 'orderCount' => 0, 'totalSales' => 0,
+        ];
+    }
+    $orderCount = 0;
+    $totalCents = 0;
+    foreach (completedSystemRevenue($start, $end) as $sale) {
+        $key = (new DateTimeImmutable($sale['date']))->setTimezone($date->getTimezone())->format($keyFormat);
+        $cents = (int)round($sale['salesAmount'] * 100);
+        $buckets[$key]['orderCount']++;
+        $buckets[$key]['totalSales'] += $cents;
+        $orderCount++;
+        $totalCents += $cents;
+    }
+    foreach ($buckets as &$bucket) $bucket['totalSales'] /= 100;
+    unset($bucket);
+
+    return [
+        'startDate' => $start->format('Y-m-d'),
+        'endDate' => $end->modify('-1 day')->format('Y-m-d'),
+        'orderCount' => $orderCount,
+        'totalSales' => $totalCents / 100,
+        'averageOrderValue' => $orderCount ? round($totalCents / $orderCount) / 100 : 0,
+        'breakdown' => array_values($buckets),
+    ];
 }
 
 function createClientAccount(array $input): array {
@@ -627,6 +678,22 @@ function route(string $method, string $path): void {
         respond(createPendingRegistration($input), 201);
     }
     $user = currentUser();
+
+    if ($path === '/sales-reports' && $method === 'GET') {
+        requireManagerOrAdmin();
+        $period = $_GET['period'] ?? 'daily';
+        if (!in_array($period, ['daily', 'weekly', 'monthly', 'yearly'], true)) fail(400, 'Invalid sales report period.');
+        $timeZone = new DateTimeZone('Asia/Manila');
+        $today = new DateTimeImmutable('today', $timeZone);
+        $dateInput = $_GET['date'] ?? $today->format('Y-m-d');
+        $date = is_string($dateInput) && preg_match('/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/D', $dateInput)
+            ? DateTimeImmutable::createFromFormat('!Y-m-d', $dateInput, $timeZone)
+            : false;
+        if (!$date || $date->format('Y-m-d') !== $dateInput || $dateInput < '0001-01-01' || $date > $today) {
+            fail(400, 'Choose a valid sales report date up to today.');
+        }
+        respond(systemSalesReport($period, $date));
+    }
 
     if ($path === '/admin/approvals' && $method === 'GET') {
         requireAdmin();
@@ -723,6 +790,10 @@ function route(string $method, string $path): void {
             'is_available' => filter_var($rawAvailable, FILTER_VALIDATE_BOOLEAN),
             'expiration_date' => $expirationDate,
         ];
+        if (array_key_exists('category', $input)) {
+            $category = cleanText($input['category'] ?? '', 'Category', 80);
+            $data['category'] = $category === '' ? null : $category;
+        }
         $existing = null;
         if ($method === 'PUT') {
             $id = basename($path);
@@ -751,8 +822,12 @@ function route(string $method, string $path): void {
             'stock_quantity' => nonnegativeInteger($input['stockQuantity'] ?? $existing['stock_quantity'] ?? null, 'Stock quantity'),
             'is_available' => filter_var($rawAvailable, FILTER_VALIDATE_BOOLEAN),
             'expiration_date' => $expirationDate,
-            'image_url' => imageUpload($existing['image_url'] ?? null),
         ];
+        if (array_key_exists('category', $input)) {
+            $category = cleanText($input['category'] ?? '', 'Category', 80);
+            $data['category'] = $category === '' ? null : $category;
+        }
+        $data['image_url'] = imageUpload($existing['image_url'] ?? null);
         respond(medicineOutput(updateTable('medicines', 'id=eq.' . rawurlencode($medicineId), $data)));
     }
     if (preg_match('#^/admin/medicines/([^/]+)$#', $path, $match) && $method === 'DELETE') {
@@ -865,7 +940,7 @@ function route(string $method, string $path): void {
         $importId = null;
         $isCleanedWorkbook = array_key_exists('monthlyRevenue', $preview);
         $forecastRecords = $isCleanedWorkbook ? ($preview['forecastRecords'] ?? []) : ($preview['records'] ?? []);
-        $canImport = ($preview['invalidRows'] ?? 1) === 0 && $forecastRecords !== [];
+        $canImport = ($preview['invalidRows'] ?? 1) === 0 && ($preview['valid'] ?? true) && $forecastRecords !== [];
         $sourceHash = hash_file('sha256', $file['tmp_name']);
         if ($canImport && is_string($sourceHash)) {
             $existingImport = oneTable('forecast_imports', 'source_sha256=eq.' . rawurlencode($sourceHash) . '&uploaded_by=eq.' . rawurlencode($user['id']));
@@ -909,7 +984,7 @@ function route(string $method, string $path): void {
         unset($preview['records']);
         unset($preview['sourceRecords']);
         unset($preview['transactions']);
-        respond(['valid' => $importId !== null, 'importId' => $importId, ...$preview]);
+        respond([...$preview, 'valid' => $importId !== null, 'importId' => $importId]);
     }
     if ($path === '/admin/forecasts/run' && $method === 'POST') {
         $admin = requireManagerOrAdmin();
@@ -917,20 +992,18 @@ function route(string $method, string $path): void {
         $rawHorizon = $input['horizon'] ?? 3;
         if (!(is_int($rawHorizon) || (is_string($rawHorizon) && preg_match('/^\\d+$/', $rawHorizon))) || !in_array((int)$rawHorizon, [1, 3, 6, 12], true)) fail(400, 'Choose a forecast horizon of 1, 3, 6, or 12 months.');
         $horizon = (int)$rawHorizon;
-        $excelSales = [];
-        $rawImportId = $input['importId'] ?? null;
-        $importId = $rawImportId === null || $rawImportId === '' ? '' : requireUuid($rawImportId, 'Historical import');
-        $importData = null;
-        if ($importId !== '') {
-            $importData = oneTable('forecast_imports', 'id=eq.' . rawurlencode($importId) . '&uploaded_by=eq.' . rawurlencode($admin['id']));
-            if (!$importData || !is_array($importData['forecast_records'] ?? null)) fail(400, 'Historical sales import is unavailable. Upload the workbook again.');
+        $imports = selectAllRows('forecast_imports', 'id,file_name,review_status,source_columns,source_sha256,forecast_records,transaction_records', 'review_status=in.(approved,test_only)&order=created_at.asc,id.asc');
+        try {
+            $consolidated = reconcileForecastRevenue($imports, completedSystemRevenue());
+        } catch (DomainException $error) {
+            fail(422, $error->getMessage());
         }
         $result = runForecastEngine([
             'action' => 'revenue_forecast',
             'horizon' => $horizon,
-            'records' => $importData['forecast_records'] ?? [],
-            'systemRevenue' => completedSystemRevenue(),
+            'records' => $consolidated['records'],
         ]);
+        $result['sourceAudit'] = $consolidated['audit'];
         $run = insertTable('forecast_runs', [
             'generated_by' => $admin['id'],
             'historical_start_date' => $result['historicalStartDate'],
@@ -953,8 +1026,6 @@ function route(string $method, string $path): void {
         $result['id'] = (string)$run['id'];
         $result['createdAt'] = $run['created_at'] ?? null;
         $result['modelType'] = (string)$run['model_type'];
-        $result['importId'] = $importId !== '' ? $importId : null;
-        $result['createdAt'] = $run['created_at'] ?? null;
         respond($result, 201);
     }
     if ($path === '/admin/forecasts' && $method === 'GET') {
@@ -1072,9 +1143,21 @@ function route(string $method, string $path): void {
         }
         respond(['runs' => $output]);
     }
+    if (preg_match('#^/admin/forecasts/imports/([^/]+)$#', $path, $matches) && $method === 'PATCH') {
+        $reviewer = requireManagerOrAdmin();
+        $id = requireUuid($matches[1], 'Historical import');
+        $status = jsonBody()['reviewStatus'] ?? null;
+        if (!in_array($status, ['pending', 'approved', 'test_only'], true)) fail(400, 'Choose a valid import review status.');
+        updateTable('forecast_imports', 'id=eq.' . rawurlencode($id), [
+            'review_status' => $status,
+            'reviewed_by' => $reviewer['id'],
+            'reviewed_at' => gmdate('c'),
+        ]);
+        respond(['id' => $id, 'reviewStatus' => $status]);
+    }
     if ($path === '/admin/forecasts/imports' && $method === 'GET') {
         requireManagerOrAdmin();
-        $rows = selectAllRows('forecast_imports', 'id,file_name,raw_row_count,valid_row_count,invalid_row_count,duplicate_row_count,created_at', 'uploaded_by=eq.' . rawurlencode($user['id']) . '&order=created_at.desc');
+        $rows = selectAllRows('forecast_imports', 'id,file_name,raw_row_count,valid_row_count,invalid_row_count,duplicate_row_count,created_at,review_status', 'order=created_at.desc,id.desc');
         $imports = array_map(static fn(array $row): array => [
             'id' => (string)$row['id'],
             'fileName' => (string)$row['file_name'],
@@ -1082,6 +1165,7 @@ function route(string $method, string $path): void {
             'validRows' => (int)$row['valid_row_count'],
             'invalidRows' => (int)$row['invalid_row_count'],
             'duplicateRows' => (int)$row['duplicate_row_count'],
+            'reviewStatus' => (string)$row['review_status'],
             'createdAt' => $row['created_at'] ?? null,
         ], $rows);
         respond(['imports' => $imports]);

@@ -41,6 +41,36 @@ class RevenueForecastTests(unittest.TestCase):
         self.assertEqual(result["sourceRecords"][0]["values"][1], "1,200.50")
         self.assertEqual(result["records"][0]["salesAmount"], 1200.5)
 
+    def test_import_preserves_system_order_ids_and_distinct_same_product_invoice_lines(self):
+        source = workbook_base64(
+            ["Date", "Sales Amount", "Invoice", "Product", "Invoice Line ID", "System Order ID"],
+            [
+                ["2026-06-01", 500, "INV-1", "Product A", "1", "order-1"],
+                ["2026-06-01", 500, "INV-1", "Product A", "2", "order-1"],
+                ["2026-06-01", 500, "INV-1", "Product A", "2", "order-1"],
+            ],
+        )
+        result = revenue.preview_excel(source)
+        self.assertEqual(result["duplicateRows"], 1)
+        self.assertEqual([row["invoiceLineId"] for row in result["records"]], ["1", "2"])
+        self.assertEqual({row["systemOrderId"] for row in result["records"]}, {"order-1"})
+
+    def test_six_consecutive_months_have_three_lag_rows_and_no_three_month_holdout(self):
+        amounts = [100, 120, 150, 200, 170, 250]
+        records = [
+            {"date": f"2026-{month:02d}-01", "salesAmount": amount}
+            for month, amount in enumerate(amounts, start=6)
+        ]
+        result = revenue.forecast(records, 3)
+        self.assertEqual(result["trainingObservationCount"], 3)
+        self.assertEqual(result["evaluationAvailable"], False)
+        self.assertTrue(all(result["metrics"][metric] is None for metric in ("mae", "mape", "rmse")))
+        self.assertEqual(result["oneStepEvaluation"]["models"][0]["metrics"]["testObservations"], 2)
+        self.assertEqual(
+            [row["period"] for row in result["forecastMonthlyRevenue"]],
+            ["2026-12", "2027-01", "2027-02"],
+        )
+
     def test_monthly_aggregation_does_not_create_missing_zero_months(self):
         months, totals = revenue.aggregate_monthly([
             {"date": "2026-01-05", "salesAmount": 10},
