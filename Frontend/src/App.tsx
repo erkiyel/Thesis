@@ -11,6 +11,7 @@ import ResetPassword from '@/pages/reset-password';
 import AuthConfirmation from '@/pages/auth-confirmation';
 import { FoundationHome, ProfilePage } from '@/pages/foundation';
 import UserManagement from '@/pages/user-management';
+import SalesReportsPage from '@/pages/sales-reports';
 import { AdminDashboardPage, ClientCataloguePage } from '@/pages/operations';
 import { AuthProvider, useAuth } from '@/hooks/use-auth';
 import { AdminInventoryAlertHost } from '@/components/inventory-alerts';
@@ -115,6 +116,9 @@ function Router() {
         <Route path="/admin/users">
           <Protected role="admin"><UserManagement /></Protected>
         </Route>
+        <Route path="/admin/sales-reports">
+          <Protected role="admin"><SalesReportsPage role="admin" /></Protected>
+        </Route>
         <Route path="/admin/orders">
           <Protected role="admin"><AdminDashboardPage view="orders" /></Protected>
         </Route>
@@ -129,6 +133,9 @@ function Router() {
         </Route>
         <Route path="/manager/inventory">
           <Protected role="manager"><AdminDashboardPage view="inventory" role="manager" /></Protected>
+        </Route>
+        <Route path="/manager/sales-reports">
+          <Protected role="manager"><SalesReportsPage role="manager" /></Protected>
         </Route>
         <Route path="/manager/orders">
           <Protected role="manager"><AdminDashboardPage view="orders" role="manager" /></Protected>

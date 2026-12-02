@@ -23,6 +23,8 @@ ALIASES = {
     "date": {"date", "sale date", "sales date", "transaction date", "invoice date"},
     "amount": {"sales amount", "amount", "revenue", "total sales", "invoice amount", "net sales"},
     "invoice": {"invoice", "invoice number", "invoice no", "reference", "delivery reference", "transaction id"},
+    "line": {"invoice line id", "invoice line number", "line id"},
+    "system_order": {"system order id", "jacdash order id"},
     "customer": {"customer", "client", "institution", "customer name", "institution name"},
     "product": {"medicine", "medicine/product", "product", "description", "item", "medicine description"},
 }
@@ -139,18 +141,22 @@ def preview_excel(excel_base64: str) -> dict:
             if len(errors) < 100:
                 errors.append({"row": row_number, "messages": messages})
             continue
+        line_id = str(get("line") or "").strip()
+        system_order_id = str(get("system_order") or "").strip()
         record = {
             "date": date_value.isoformat(),
             "salesAmount": round(amount, 2),
             "invoiceReference": invoice or None,
+            "invoiceLineId": line_id or None,
+            "systemOrderId": system_order_id or None,
             "customer": customer or None,
             "productDescription": product or None,
             "sourceRow": row_number,
         }
         # Only deduplicate where an invoice/reference exists. Identical rows
         # without a reference may be legitimate separate transactions.
-        if invoice:
-            fingerprint = hashlib.sha256("|".join((invoice.casefold(), record["date"], f"{amount:.2f}", customer.casefold(), product.casefold())).encode()).hexdigest()
+        if invoice or (system_order_id and line_id):
+            fingerprint = hashlib.sha256("|".join((invoice.casefold(), line_id.casefold(), system_order_id.casefold(), record["date"], f"{amount:.2f}", customer.casefold(), product.casefold())).encode()).hexdigest()
             if fingerprint in seen_fingerprints:
                 duplicates += 1
                 continue

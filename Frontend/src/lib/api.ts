@@ -11,6 +11,7 @@ export type Medicine = {
   isAvailable: boolean;
   imageUrl: string | null;
   expirationDate?: string | null;
+  category?: string | null;
   createdAt: string | null;
   updatedAt: string | null;
 };

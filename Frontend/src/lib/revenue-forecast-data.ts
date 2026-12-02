@@ -66,9 +66,12 @@ export type RevenueRun = {
   overlapMonthsUsingImportedOnly?: string[];
   overlapSystemMonthsExcluded?: number;
   forecastVersion: string;
+  sourceAudit?: { approvedWorkbooks: number; systemRowsIncluded: number; duplicatesExcluded: number; linkedImportRowsExcluded: number; workbookCopiesExcluded: number };
 };
 
-export type HistoricalImport = { id: string; fileName: string; rowCount: number; validRows: number; invalidRows: number; duplicateRows: number; createdAt: string | null };
+export type ImportReviewStatus = 'pending' | 'approved' | 'test_only';
+
+export type HistoricalImport = { reviewStatus: ImportReviewStatus; id: string; fileName: string; rowCount: number; validRows: number; invalidRows: number; duplicateRows: number; createdAt: string | null };
 
 type JsonRecord = Record<string, unknown>;
 
@@ -232,6 +235,13 @@ export function normalizeRevenueRun(value: unknown, index: number): RevenueRun {
     actualMonthlyRevenue: optionalArray(value.actualMonthlyRevenue, 'actualMonthlyRevenue', path, normalizeMonthlyActual),
     forecastMonthlyRevenue: optionalArray(value.forecastMonthlyRevenue, 'forecastMonthlyRevenue', path, normalizeMonthlyForecast),
     missingMonths: Array.isArray(value.missingMonths) ? value.missingMonths as string[] : [],
+    sourceAudit: isRecord(value.sourceAudit) ? {
+      approvedWorkbooks: Array.isArray(value.sourceAudit.imports) ? value.sourceAudit.imports.length : 0,
+      systemRowsIncluded: numberOr(value.sourceAudit.systemRowsIncluded, 0, 'sourceAudit.systemRowsIncluded'),
+      duplicatesExcluded: numberOr(value.sourceAudit.duplicatesExcluded, 0, 'sourceAudit.duplicatesExcluded'),
+      linkedImportRowsExcluded: numberOr(value.sourceAudit.linkedImportRowsExcluded, 0, 'sourceAudit.linkedImportRowsExcluded'),
+      workbookCopiesExcluded: numberOr(value.sourceAudit.workbookCopiesExcluded, 0, 'sourceAudit.workbookCopiesExcluded'),
+    } : undefined,
     overlapMonthsUsingImportedOnly: Array.isArray(value.overlapMonthsUsingImportedOnly) ? value.overlapMonthsUsingImportedOnly as string[] : undefined,
     overlapSystemMonthsExcluded: numberOr(value.overlapSystemMonthsExcluded, 0, `${path}.overlapSystemMonthsExcluded`),
     forecastVersion: typeof value.forecastVersion === 'string' ? value.forecastVersion : 'legacy',
@@ -251,6 +261,7 @@ export function parseRevenueImportsResponse(value: unknown): HistoricalImport[] 
     return {
       id: entry.id,
       fileName: entry.fileName,
+      reviewStatus: entry.reviewStatus === 'approved' || entry.reviewStatus === 'test_only' ? entry.reviewStatus : 'pending',
       rowCount: numberOr(entry.rowCount, 0, `${path}.rowCount`),
       validRows: numberOr(entry.validRows, 0, `${path}.validRows`),
       invalidRows: numberOr(entry.invalidRows, 0, `${path}.invalidRows`),

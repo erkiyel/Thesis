@@ -2,6 +2,15 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { normalizeRevenueRun, parseRevenueImportsResponse, parseRevenueRunsResponse } from './revenue-forecast-data.ts';
 
+test('import review status preserves approval and defaults older imports to pending', () => {
+  const imports = parseRevenueImportsResponse({ imports: [
+    { id: 'real', fileName: 'real.xlsx', reviewStatus: 'approved' },
+    { id: 'test', fileName: 'test.xlsx', reviewStatus: 'test_only' },
+    { id: 'legacy', fileName: 'legacy.xlsx' },
+  ] });
+  assert.deepEqual(imports.map((item) => item.reviewStatus), ['approved', 'test_only', 'pending']);
+});
+
 test('an absent runs envelope is reported as a malformed API response', () => {
   assert.throws(
     () => parseRevenueRunsResponse({}),

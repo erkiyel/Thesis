@@ -448,6 +448,8 @@ def preview_cleaned_workbook(excel_base64: str) -> dict:
             "customer_type": {"customer type", "customer category"},
             "po": {"po", "po no", "po number", "purchase order"},
             "si": {"si", "si no", "si number", "sales invoice"},
+            "line_id": {"invoice line id", "invoice line number", "line id"},
+            "system_order_id": {"system order id", "jacdash order id"},
             "dr": {"dr", "dr no", "dr number", "delivery receipt"},
             "government_amount": {"government amount php", "government amount"},
             "private_amount": {"private amount php", "private amount"},
@@ -537,11 +539,15 @@ def preview_cleaned_workbook(excel_base64: str) -> dict:
             source_row = row_number
 
         source_payload = {header: safe_value(value) for header, value in zip(source_headers["Clean Sales Records"], row)}
+        line_id = str(get(row, "line_id") or "").strip()
+        system_order_id = str(get(row, "system_order_id") or "").strip()
         fingerprint_fields = [
             transaction_date.isoformat() if transaction_date else "",
             normalize(client), normalize(product), customer_type or normalize(customer_raw),
             normalize(po), normalize(si), normalize(dr), f"{amount:.2f}",
         ]
+        if line_id or system_order_id:
+            fingerprint_fields.extend((normalize(line_id), normalize(system_order_id)))
         fingerprint = hashlib.sha256("|".join(fingerprint_fields).encode("utf-8")).hexdigest()
         if status == "included" and fingerprint in exact_fingerprints:
             duplicate_rows += 1
@@ -558,6 +564,8 @@ def preview_cleaned_workbook(excel_base64: str) -> dict:
             "poNumber": po,
             "siNumber": si,
             "drNumber": dr,
+            "invoiceLineId": line_id or None,
+            "systemOrderId": system_order_id or None,
             "governmentAmount": float(government_amount) if government_amount is not None else None,
             "privateAmount": float(private_amount) if private_amount is not None else None,
             "salesAmount": float(amount),

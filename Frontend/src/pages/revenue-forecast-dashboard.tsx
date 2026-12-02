@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Tooltip as InfoTooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { apiRequest, formatDate } from '@/lib/api';
-import { normalizeRevenueRun, parseRevenueImportsResponse, parseRevenueRunsResponse, type HistoricalImport, type RevenueMetrics, type RevenueRun } from '@/lib/revenue-forecast-data';
+import { normalizeRevenueRun, parseRevenueImportsResponse, parseRevenueRunsResponse, type HistoricalImport, type ImportReviewStatus, type RevenueMetrics, type RevenueRun } from '@/lib/revenue-forecast-data';
 
 type Metrics = RevenueMetrics;
 type RevenuePreview = { valid: boolean; importId: string | null; duplicateUpload?: boolean; rawRowCount: number; validRows: number; reviewRows?: number; invalidRows: number; duplicateRows: number; errors: Array<{ row: number; messages: string[] }>; errorsTruncated?: boolean; columns?: Record<string, string>; historicalStartDate?: string; historicalEndDate?: string; observedMonths: number; missingMonths: string[]; reconciliationErrors?: Array<{ month: string; transactionRevenue: number | null; monthlySheetRevenue: number | null; transactionRecordCount: number | null; monthlySheetRecordCount: number | null }>; monthlyRevenue?: Array<{ month: string; revenue: number | null; records: number | null; coverage: string; notes: string }>; unresolvedReviewRows?: Array<{ sourceRow: number; transactionDate: string | null; clientName: string | null; productDescription: string | null; customerType: string | null; siNumber: string | null; qualityNotes: string | null }>; preview: Array<{ date?: string; transactionDate?: string | null; salesAmount: number; invoiceReference?: string | null; siNumber?: string | null; customer?: string | null; clientName?: string | null; productDescription: string | null; sourceRow: number }> };
@@ -69,10 +69,9 @@ export default function RevenueForecastDashboard({ role = 'admin' }: { role?: 'a
   const [runs, setRuns] = useState<RevenueRun[]>([]);
   const [imports, setImports] = useState<HistoricalImport[]>([]);
   const [selectedRunId, setSelectedRunId] = useState('');
-  const [importId, setImportId] = useState('');
+  const [reviewing, setReviewing] = useState(false);
   const [horizon, setHorizon] = useState(3);
   const [preview, setPreview] = useState<RevenuePreview | null>(null);
-  const [file, setFile] = useState<File | null>(null);
   const [loading, setLoading] = useState(true);
   const [previewing, setPreviewing] = useState(false);
   const [running, setRunning] = useState(false);
@@ -107,10 +106,10 @@ export default function RevenueForecastDashboard({ role = 'admin' }: { role?: 'a
   async function chooseFile(event: ChangeEvent<HTMLInputElement>) {
     const next = event.currentTarget.files?.[0] ?? null;
     event.currentTarget.value = '';
-    setFile(next); setPreview(null); setImportId(''); setError('');
+    setPreview(null); setError('');
     if (!next) return;
     if (!next.name.toLowerCase().endsWith('.xlsx') || next.size < 1 || next.size > 10 * 1024 * 1024) {
-      setFile(null); setError('Choose a non-empty .xlsx workbook up to 10 MB.'); return;
+      setError('Choose a non-empty .xlsx workbook up to 10 MB.'); return;
     }
     const body = new FormData(); body.append('file', next);
     setPreviewing(true);
@@ -118,9 +117,7 @@ export default function RevenueForecastDashboard({ role = 'admin' }: { role?: 'a
       const result = parseRevenuePreviewResponse(await apiRequest<unknown>('/admin/forecasts/preview', { method: 'POST', body }));
       setPreview(result);
       if (result.importId && result.valid) {
-        setImportId(result.importId);
-        const saved = await apiRequest<unknown>('/admin/forecasts/imports', { cache: 'no-store' });
-        setImports(parseRevenueImportsResponse(saved));
+        await refreshImportsOnly();
       } else if (!result.valid) setError('Correct the invalid records before forecasting. No import was saved.');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Unable to validate the workbook.');
@@ -128,10 +125,9 @@ export default function RevenueForecastDashboard({ role = 'admin' }: { role?: 'a
   }
 
   async function runForecast() {
-    if (file && !preview?.valid) { setError('Validate the selected workbook before forecasting.'); return; }
     setRunning(true); setError('');
     try {
-      const response = await apiRequest<unknown>('/admin/forecasts/run', { method: 'POST', body: JSON.stringify({ horizon, importId: importId || null }) });
+      const response = await apiRequest<unknown>('/admin/forecasts/run', { method: 'POST', body: JSON.stringify({ horizon }) });
       const result = normalizeRevenueRun(response, 0);
       if (result.predictionTarget !== 'monthly_sales_revenue_php') throw new Error('Forecast run API returned a record for an unexpected prediction target.');
       setRuns((current) => [result, ...current.filter((run) => run.id !== result.id)]);
@@ -140,6 +136,16 @@ export default function RevenueForecastDashboard({ role = 'admin' }: { role?: 'a
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Unable to generate the revenue forecast.');
     } finally { setRunning(false); }
+  }
+
+  async function reviewImport(id: string, reviewStatus: ImportReviewStatus) {
+    setReviewing(true); setError('');
+    try {
+      await apiRequest<unknown>(`/admin/forecasts/imports/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ reviewStatus }) });
+      await refreshImportsOnly();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Unable to update import status.');
+    } finally { setReviewing(false); }
   }
 
   async function refreshImportsOnly() {
@@ -157,12 +163,21 @@ export default function RevenueForecastDashboard({ role = 'admin' }: { role?: 'a
 
       <section className="rounded-2xl border border-border bg-card p-6 sm:p-8">
         <div className="flex items-start gap-4"><span className="flex size-10 items-center justify-center rounded-xl bg-secondary text-primary"><FileSpreadsheet size={18} /></span><div><h3 className="font-serif text-2xl font-extrabold">Historical revenue import</h3><p className="mt-2 text-sm text-muted-foreground">Use real transaction rows with Date and Sales Amount (PHP). Quantity Sold is not required or used.</p></div></div>
-        <div className="mt-5 flex flex-wrap items-end gap-4"><label className="grid gap-2 text-xs font-semibold text-muted-foreground">Revenue workbook (.xlsx)<Input type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={(event) => void chooseFile(event)} /></label><label className="grid gap-2 text-xs font-semibold text-muted-foreground">Historical source<select className="h-10 min-w-64 rounded-md border border-input bg-background px-3 text-sm" value={importId} onChange={(event) => { setImportId(event.target.value); setFile(null); setPreview(null); }}><option value="">Completed system sales only</option>{imports.map((item) => <option key={item.id} value={item.id}>{item.fileName} · {item.validRows.toLocaleString()} included rows</option>)}</select></label>{previewing && <span role="status" className="text-sm text-muted-foreground">Validating source rows…</span>}{preview?.valid && <span role="status" className="text-sm text-emerald-700">{preview.validRows.toLocaleString()} included rows{preview.duplicateUpload ? ' · this workbook was already imported' : ' · saved as source import'}</span>}</div>
+        <div className="mt-5 flex flex-wrap items-end gap-4"><label className="grid gap-2 text-xs font-semibold text-muted-foreground">Revenue workbook (.xlsx)<Input type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={(event) => void chooseFile(event)} /></label>{previewing && <span role="status" className="text-sm text-muted-foreground">Validating source rows…</span>}{preview?.valid && <span role="status" className="text-sm text-emerald-700">{preview.validRows.toLocaleString()} included rows{preview.duplicateUpload ? ' · this workbook was already imported' : ' · saved as source import'}</span>}</div>
+        <p className="mt-4 text-sm text-muted-foreground">Forecasts use approved imports and paid, delivered system sales. Approve verified real sales after checking overlap. For sales represented by a system order, include its System Order ID. Use invoice line IDs when one invoice has repeated product lines.</p>
+        {imports.length > 0 && <ul className="mt-3 space-y-2">{imports.map((item) => <li key={item.id} className="flex flex-wrap items-center justify-between gap-2 border-b border-border py-2 text-sm">
+          <span>{item.fileName} · {item.validRows.toLocaleString()} included rows · {formatDate(item.createdAt)}</span>
+          <select aria-label={`Review status for ${item.fileName}`} className="h-9 rounded-md border border-input bg-background px-2" value={item.reviewStatus} disabled={reviewing || running || previewing} onChange={(event) => void reviewImport(item.id, event.target.value as ImportReviewStatus)}>
+            <option value="pending">Pending review</option>
+            <option value="approved">Approved for forecasting</option>
+            <option value="test_only">Test only</option>
+          </select>
+        </li>)}</ul>}
         {preview && <div className="mt-5 space-y-4 rounded-xl border border-border p-4"><div className="flex flex-wrap gap-2 text-xs"><span className="rounded-md bg-secondary px-3 py-2">Clean sales rows: {preview.rawRowCount}</span><span className="rounded-md bg-emerald-600/10 px-3 py-2 text-emerald-800">Included: {preview.validRows}</span><span className="rounded-md bg-orange-500/10 px-3 py-2 text-orange-800">Duplicate rows excluded: {preview.duplicateRows}</span><span className="rounded-md bg-orange-500/10 px-3 py-2 text-orange-800">Needs review: {preview.reviewRows ?? 0}</span><span className="rounded-md bg-secondary px-3 py-2">Observed revenue months: {preview.observedMonths}</span></div><p className="text-xs text-muted-foreground">Monthly Revenue totals reconcile against Included transactions. Missing months remain unknown and are never filled with zero. {preview.historicalStartDate} to {preview.historicalEndDate}</p>{preview.missingMonths.length > 0 && <p className="text-xs text-orange-800">Reporting gaps: {preview.missingMonths.join(', ')}</p>}{preview.reconciliationErrors?.length ? <ul className="space-y-1 text-xs text-destructive">{preview.reconciliationErrors.map((row) => <li key={row.month}>{row.month}: transaction total {money(row.transactionRevenue)} / {row.transactionRecordCount ?? 0} rows; monthly sheet {money(row.monthlySheetRevenue)} / {row.monthlySheetRecordCount ?? 0} rows.</li>)}</ul> : <p className="text-xs text-emerald-700">Transaction amounts and record counts match the Monthly Revenue sheet.</p>}{preview.errors.length > 0 && <ul className="space-y-1 text-xs text-destructive">{preview.errors.slice(0, 10).map((row) => <li key={row.row}>Row {row.row}: {row.messages.join(' ')}</li>)}</ul>}{preview.unresolvedReviewRows?.length ? <div className="rounded-lg bg-orange-500/5 p-3 text-xs"><p className="font-semibold text-orange-900">Excluded review rows</p>{preview.unresolvedReviewRows.map((row) => <p key={row.sourceRow} className="mt-1 text-orange-900">Row {row.sourceRow}: {row.clientName ?? 'Client not recorded'} · {row.productDescription ?? 'Product not recorded'} · {row.qualityNotes ?? 'Needs review'}</p>)}</div> : null}{preview.monthlyRevenue?.length ? <div className="max-h-52 overflow-auto rounded-lg border border-border"><table className="w-full min-w-[450px] text-left text-xs"><thead className="sticky top-0 bg-background"><tr className="border-b border-border"><th className="p-2">Month</th><th className="p-2">Included sales</th><th className="p-2">Transactions</th><th className="p-2">Coverage</th></tr></thead><tbody>{preview.monthlyRevenue.map((row) => <tr key={row.month} className="border-b border-border/50"><td className="p-2">{row.month}</td><td className="p-2">{money(row.revenue)}</td><td className="p-2">{row.records ?? '—'}</td><td className="p-2">{row.coverage}</td></tr>)}</tbody></table></div> : <div className="overflow-x-auto"><table className="w-full min-w-[650px] text-left text-xs"><thead><tr className="border-b border-border"><th className="p-2">Date</th><th className="p-2">Customer / Institution</th><th className="p-2">Invoice</th><th className="p-2">Product description</th><th className="p-2">Sales amount</th></tr></thead><tbody>{preview.preview.slice(0, 8).map((row, index) => <tr key={`${row.sourceRow}-${index}`} className="border-b border-border/50"><td className="p-2">{row.date ?? row.transactionDate ?? '—'}</td><td className="p-2">{row.customer ?? row.clientName ?? '—'}</td><td className="p-2">{row.invoiceReference ?? row.siNumber ?? '—'}</td><td className="p-2">{row.productDescription ?? '—'}</td><td className="p-2">{money(row.salesAmount)}</td></tr>)}</tbody></table></div>}</div>}
       </section>
 
       <section className="rounded-2xl border border-border bg-card p-6 sm:p-8">
-        <div className="flex flex-wrap items-end justify-between gap-4"><div className="flex items-start gap-4"><span className="flex size-10 items-center justify-center rounded-xl bg-secondary text-primary"><BrainCircuit size={18} /></span><div><p className="font-mono text-[10px] uppercase tracking-[0.16em] text-muted-foreground">XGBoost Regressor</p><h3 className="mt-2 font-serif text-2xl font-extrabold">Generate a revenue forecast</h3></div></div><div className="flex items-end gap-3"><label className="grid gap-1 text-xs font-medium">Horizon<select value={horizon} onChange={(event) => setHorizon(Number(event.target.value))} className="h-10 rounded-md border border-input bg-background px-3 text-sm">{[1, 3, 6, 12].map((months) => <option key={months} value={months}>{months} months</option>)}</select></label><Button type="button" disabled={running || previewing} onClick={() => void runForecast()}>{running ? 'Evaluating…' : 'Run forecast'} <TrendingUp size={16} /></Button></div></div>
+        <div className="flex flex-wrap items-end justify-between gap-4"><div className="flex items-start gap-4"><span className="flex size-10 items-center justify-center rounded-xl bg-secondary text-primary"><BrainCircuit size={18} /></span><div><p className="font-mono text-[10px] uppercase tracking-[0.16em] text-muted-foreground">XGBoost Regressor</p><h3 className="mt-2 font-serif text-2xl font-extrabold">Generate a revenue forecast</h3></div></div><div className="flex items-end gap-3"><label className="grid gap-1 text-xs font-medium">Horizon<select value={horizon} onChange={(event) => setHorizon(Number(event.target.value))} className="h-10 rounded-md border border-input bg-background px-3 text-sm">{[1, 3, 6, 12].map((months) => <option key={months} value={months}>{months} months</option>)}</select></label><Button type="button" disabled={running || previewing || reviewing} onClick={() => void runForecast()}>{running ? 'Evaluating…' : 'Run forecast'} <TrendingUp size={16} /></Button></div></div>
          <p className="mt-3 text-xs text-muted-foreground">Requires at least 4 consecutive observed monthly revenue totals to train. Four months is a minimum, not a reliability guarantee. Walk-forward comparisons use only valid chronological test folds; metrics are omitted when a separate test is unavailable. Missing months are not assumed to be zero.</p>
         {(running || previewing) && <p role="status" aria-live="polite" className="mt-3 text-sm text-muted-foreground">{running ? 'Running chronological evaluation and saving the forecast…' : 'Validating the revenue workbook…'}</p>}
       </section>
@@ -177,6 +192,7 @@ export default function RevenueForecastDashboard({ role = 'admin' }: { role?: 'a
           {selectedRun.dataLimitationWarning && <p role="status" className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/5 px-4 py-3 text-sm text-amber-900">{selectedRun.dataLimitationWarning}</p>}
           {selectedRun.forecastVersion !== TEMPORAL_EVALUATION_VERSION && <p role="status" className="mt-3 rounded-lg border border-amber-500/30 bg-amber-500/5 px-4 py-3 text-sm text-amber-900">This is a preserved historical run from the earlier evaluation implementation. Its stored scores and predictions have not been overwritten and should not be interpreted as results from the current evaluation procedure.</p>}
           {selectedRun.missingMonths.length > 0 && <p className="mt-2 text-xs text-orange-800">Data quality: missing reported months were not filled with zero: {selectedRun.missingMonths.join(', ')}</p>}
+          {selectedRun.sourceAudit ? <p className="mt-2 text-xs text-muted-foreground">Approved workbooks used: {selectedRun.sourceAudit.approvedWorkbooks}. System orders included: {selectedRun.sourceAudit.systemRowsIncluded}. Duplicate workbook rows excluded: {selectedRun.sourceAudit.duplicatesExcluded}. Workbook rows linked to counted orders: {selectedRun.sourceAudit.linkedImportRowsExcluded}. Workbook copies skipped: {selectedRun.sourceAudit.workbookCopiesExcluded}.</p> : <p className="mt-2 text-xs text-muted-foreground">This run predates approved-source tracking.</p>}
           {(selectedRun.overlapSystemMonthsExcluded ?? 0) > 0 && <p className="mt-2 text-xs text-orange-800">For overlapping imported/system months, imported revenue was used to avoid double-counting ({selectedRun.overlapMonthsUsingImportedOnly?.join(', ')}).</p>}
           <p className="mt-2 break-words text-xs text-muted-foreground">Model settings: {Object.entries(selectedRun.modelConfig).map(([key, value]) => `${key}=${value}`).join(' · ')}</p>
           <div className="mt-6 h-[340px] w-full">{chartData.length ? <ResponsiveContainer width="100%" height="100%"><LineChart data={chartData} margin={{ top: 8, right: 18, left: 10, bottom: 8 }}><CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" /><XAxis dataKey="period" tick={{ fontSize: 11 }} label={{ value: 'Month', position: 'insideBottom', offset: -4, fontSize: 12 }} /><YAxis tickFormatter={(value) => `₱${Number(value).toLocaleString()}`} tick={{ fontSize: 11 }} width={84} label={{ value: 'Monthly revenue (PHP)', angle: -90, position: 'insideLeft', fontSize: 12 }} /><Tooltip formatter={(value) => money(value == null ? null : Number(value))} /><Legend /><Line type="monotone" dataKey="actualRevenue" name="Actual Revenue" stroke="#477b62" strokeWidth={2.5} dot={{ r: 3 }} /><Line type="monotone" dataKey="forecastRevenue" name="Forecast Revenue · XGBoost" stroke="#c47c35" strokeWidth={2.5} strokeDasharray="6 4" dot={{ r: 3 }} /></LineChart></ResponsiveContainer> : <p className="flex h-full items-center justify-center rounded-lg border border-dashed border-border text-sm text-muted-foreground">No monthly chart data is available for this saved run.</p>}</div>
