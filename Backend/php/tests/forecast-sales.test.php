@@ -97,4 +97,16 @@ checkSame([['date' => '2026-12-01', 'salesAmount' => 125.0]], reconcileForecastR
     'date' => paidOrderRevenueDate($accepted), 'salesAmount' => 100, 'systemOrderId' => $accepted['id'],
 ]])['monthlyRecords']);
 
-echo "Forecast sales reconciliation and payment rules passed 26 checks.\n";
+$april = new DateTimeImmutable('2025-04-05', $manila);
+$report = salesReport('monthly', $april, $result['entries'], true);
+checkSame([205.0, 100.0, 105.0, 1, 100.0], [
+    (float)$report['totalSales'], (float)$report['systemSales'], (float)$report['workbookSales'], $report['orderCount'], (float)$report['averageOrderValue'],
+]);
+$dailyReport = salesReport('daily', $april, $result['entries'], true);
+checkSame([180, 80], [$dailyReport['totalSales'], $dailyReport['workbookSales']]);
+$summaryEntries = reconcileForecastRevenue([$summary], [])['entries'];
+checkSame(0, salesReport('daily', $april, $summaryEntries, true)['totalSales']);
+checkSame(25, salesReport('monthly', $april, $summaryEntries, true)['monthOnlySales']);
+checkSame(25, salesReport('yearly', $april, $summaryEntries, true)['totalSales']);
+
+echo "Forecast sales reconciliation, payment rules, and reports passed 31 checks.\n";

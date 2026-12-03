@@ -79,9 +79,12 @@ export default function RevenueForecastDashboard({ role = 'admin' }: { role?: 'a
   const [running, setRunning] = useState(false);
   const [error, setError] = useState('');
   const [importError, setImportError] = useState('');
-  const source = selectedSource ?? (reviewAvailable === false ? 'system' : 'all');
-  const sourceReady = source === 'system' || (reviewAvailable === true && !importError
-    && (source === 'all' || imports.some((item) => item.id === source && item.reviewStatus === 'approved')));
+  const canUseWorkbooks = reviewAvailable === true && !importError;
+  const requestedSource = selectedSource ?? (reviewAvailable === false ? 'system' : 'all');
+  const source = requestedSource === 'system' || (canUseWorkbooks
+    && (requestedSource === 'all' || imports.some((item) => item.id === requestedSource && item.reviewStatus === 'approved')))
+    ? requestedSource
+    : '';
 
   const revenueRuns = useMemo(() => runs.filter((run) => run.predictionTarget === 'monthly_sales_revenue_php'), [runs]);
   const selectedRun = revenueRuns.find((run) => run.id === selectedRunId) ?? revenueRuns[0] ?? null;
@@ -129,6 +132,7 @@ export default function RevenueForecastDashboard({ role = 'admin' }: { role?: 'a
   }
 
   async function runForecast() {
+    if (!source) return;
     setRunning(true); setError('');
     try {
       const response = await apiRequest<unknown>('/admin/forecasts/run', { method: 'POST', body: JSON.stringify({ horizon, source }) });
@@ -177,14 +181,17 @@ export default function RevenueForecastDashboard({ role = 'admin' }: { role?: 'a
         {reviewAvailable === false && <p role="status" className="mt-4 text-sm text-muted-foreground">Saved workbooks are listed below. Workbook review and forecasting from workbooks require the database migration.</p>}
         <label className="mt-5 grid w-fit gap-2 text-xs font-semibold text-muted-foreground">
           Historical source
-          <select className="h-10 min-w-64 rounded-md border border-input bg-background px-3 text-sm" value={source} disabled={running} onChange={(event) => { setSelectedSource(event.target.value); setPreview(null); setError(''); }}>
-            <option value="all" disabled={reviewAvailable !== true}>All approved workbooks + system sales</option>
+          <select className="h-10 min-w-64 rounded-md border border-input bg-background px-3 text-sm" value={source} disabled={running || reviewing} onChange={(event) => { setSelectedSource(event.target.value); setPreview(null); setError(''); }}>
+            <option value="" disabled>{reviewAvailable === null && !importError ? 'Loading workbook options…' : 'Choose a forecast source'}</option>
+            <option value="all" disabled={!canUseWorkbooks}>All approved workbooks + system sales</option>
             <option value="system">Paid system sales only</option>
-            {imports.map((item) => <option key={item.id} value={item.id} disabled={reviewAvailable !== true || item.reviewStatus !== 'approved'}>
+            {imports.map((item) => <option key={item.id} value={item.id} disabled={!canUseWorkbooks || item.reviewStatus !== 'approved'}>
               {item.fileName} · {item.validRows.toLocaleString()} included rows
+              {reviewAvailable === false ? ' · Review unavailable' : item.reviewStatus === 'pending' ? ' · Pending review' : item.reviewStatus === 'test_only' ? ' · Test only' : ''}
             </option>)}
           </select>
         </label>
+        {canUseWorkbooks && imports.some((item) => item.reviewStatus === 'pending') && <p className="mt-2 text-sm text-muted-foreground">To select a pending workbook, set its review status below to Approved for forecasting.</p>}
         <div className="mt-5 flex flex-wrap items-end gap-4"><label className="grid gap-2 text-xs font-semibold text-muted-foreground">Revenue workbook (.xlsx)<Input type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={(event) => void chooseFile(event)} /></label>{previewing && <span role="status" className="text-sm text-muted-foreground">Validating source rows…</span>}{preview?.valid && <span role="status" className="text-sm text-emerald-700">{preview.validRows.toLocaleString()} included rows{preview.duplicateUpload ? ' · this workbook was already imported' : ' · saved as source import'}</span>}</div>
         <p className="mt-4 text-sm text-muted-foreground">Forecasts use approved imports and paid system sales. System sales count in the payment month at every delivery status. Approve verified real sales after checking overlap. For sales represented by a system order, include its System Order ID. Use invoice line IDs when one invoice has repeated product lines.</p>
         {imports.length > 0 && <ul className="mt-3 space-y-2">{imports.map((item) => <li key={item.id} className="flex flex-wrap items-center justify-between gap-2 border-b border-border py-2 text-sm">
@@ -199,7 +206,7 @@ export default function RevenueForecastDashboard({ role = 'admin' }: { role?: 'a
       </section>
 
       <section className="rounded-2xl border border-border bg-card p-6 sm:p-8">
-        <div className="flex flex-wrap items-end justify-between gap-4"><div className="flex items-start gap-4"><span className="flex size-10 items-center justify-center rounded-xl bg-secondary text-primary"><BrainCircuit size={18} /></span><div><p className="font-mono text-[10px] uppercase tracking-[0.16em] text-muted-foreground">XGBoost Regressor</p><h3 className="mt-2 font-serif text-2xl font-extrabold">Generate a revenue forecast</h3></div></div><div className="flex items-end gap-3"><label className="grid gap-1 text-xs font-medium">Horizon<select value={horizon} onChange={(event) => setHorizon(Number(event.target.value))} className="h-10 rounded-md border border-input bg-background px-3 text-sm">{[1, 3, 6, 12].map((months) => <option key={months} value={months}>{months} months</option>)}</select></label><Button type="button" disabled={!sourceReady || running || previewing || reviewing} onClick={() => void runForecast()}>{running ? 'Evaluating…' : 'Run forecast'} <TrendingUp size={16} /></Button></div></div>
+        <div className="flex flex-wrap items-end justify-between gap-4"><div className="flex items-start gap-4"><span className="flex size-10 items-center justify-center rounded-xl bg-secondary text-primary"><BrainCircuit size={18} /></span><div><p className="font-mono text-[10px] uppercase tracking-[0.16em] text-muted-foreground">XGBoost Regressor</p><h3 className="mt-2 font-serif text-2xl font-extrabold">Generate a revenue forecast</h3></div></div><div className="flex items-end gap-3"><label className="grid gap-1 text-xs font-medium">Horizon<select value={horizon} onChange={(event) => setHorizon(Number(event.target.value))} className="h-10 rounded-md border border-input bg-background px-3 text-sm">{[1, 3, 6, 12].map((months) => <option key={months} value={months}>{months} months</option>)}</select></label><Button type="button" disabled={!source || running || previewing || reviewing} onClick={() => void runForecast()}>{running ? 'Evaluating…' : 'Run forecast'} <TrendingUp size={16} /></Button></div></div>
          <p className="mt-3 text-xs text-muted-foreground">Requires at least 4 consecutive observed monthly revenue totals to train. Four months is a minimum, not a reliability guarantee. Walk-forward comparisons use only valid chronological test folds; metrics are omitted when a separate test is unavailable. Missing months are not assumed to be zero.</p>
         {(running || previewing) && <p role="status" aria-live="polite" className="mt-3 text-sm text-muted-foreground">{running ? 'Running chronological evaluation and saving the forecast…' : 'Validating the revenue workbook…'}</p>}
       </section>
