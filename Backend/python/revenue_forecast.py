@@ -20,6 +20,7 @@ MIN_MONTHS = 4
 HORIZONS = {1, 3, 6, 12}
 SEED = 42
 ALIASES = {
+    "payment_date": {"payment date", "paid date", "paid at", "date paid"},
     "date": {"date", "sale date", "sales date", "transaction date", "invoice date"},
     "amount": {"sales amount", "amount", "revenue", "total sales", "invoice amount", "net sales"},
     "invoice": {"invoice", "invoice number", "invoice no", "reference", "delivery reference", "transaction id"},
@@ -108,8 +109,9 @@ def preview_excel(excel_base64: str) -> dict:
             if normalized in aliases and field not in found:
                 found[field] = index
                 columns[field] = str(header)
-    if "date" not in found or "amount" not in found:
-        raise ValueError("Revenue forecasting requires Date and Sales Amount columns. Quantity Sold is not used.")
+    revenue_date_column = "payment_date" if "payment_date" in found else "date"
+    if revenue_date_column not in found or "amount" not in found:
+        raise ValueError("Revenue forecasting requires Payment Date or Date, plus a Sales Amount column.")
 
     records: list[dict] = []
     errors: list[dict] = []
@@ -126,14 +128,15 @@ def preview_excel(excel_base64: str) -> dict:
             raise ValueError(f"The workbook exceeds the {MAX_ROWS:,} row limit.")
         source_rows.append({"row": row_number, "values": [json_safe_excel_value(value) for value in row]})
         get = lambda key: row[found[key]] if key in found and found[key] < len(row) else None
-        date_value = parse_date(get("date"))
+        date_value = parse_date(get(revenue_date_column))
         amount = parse_amount(get("amount"))
         invoice = str(get("invoice") or "").strip()
         customer = str(get("customer") or "").strip()
         product = str(get("product") or "").strip()
         messages: list[str] = []
         if date_value is None:
-            messages.append("Date is missing or invalid.")
+            label = "Payment Date" if revenue_date_column == "payment_date" else "Date"
+            messages.append(f"{label} is missing or invalid.")
         if amount is None:
             messages.append("Sales Amount must be a valid nonnegative PHP amount.")
         if messages:

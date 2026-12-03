@@ -2,32 +2,40 @@
 declare(strict_types=1);
 
 /**
- * Keep only delivered orders whose most recent payment record is paid.
+ * Keep orders whose most recent payment record is paid.
  * The payments array must be ordered newest first (created_at desc).
  */
-function paidAndDeliveredOrders(array $orders, array $payments): array {
-    $latestPaymentStatus = [];
+function paidOrders(array $orders, array $payments): array {
+    $latestPayments = [];
     foreach ($payments as $payment) {
         $orderId = (string)($payment['order_id'] ?? '');
-        if ($orderId === '' || array_key_exists($orderId, $latestPaymentStatus)) continue;
-        $latestPaymentStatus[$orderId] = strtolower(trim((string)($payment['payment_status'] ?? '')));
+        if ($orderId === '' || isset($latestPayments[$orderId])) continue;
+        $latestPayments[$orderId] = $payment;
     }
 
-    return array_values(array_filter($orders, static function (array $order) use ($latestPaymentStatus): bool {
+    $accepted = [];
+    foreach ($orders as $order) {
         $orderId = (string)($order['id'] ?? '');
-        $deliveryStatus = strtolower(trim((string)($order['order_status'] ?? '')));
-        return $orderId !== ''
-            && $deliveryStatus === 'delivered'
-            && ($latestPaymentStatus[$orderId] ?? '') === 'paid';
-    }));
+        $payment = $latestPayments[$orderId] ?? [];
+        if (strtolower(trim((string)($payment['payment_status'] ?? ''))) !== 'paid') continue;
+        $accepted[] = [...$order, 'paid_at' => $payment['paid_at'] ?? null];
+    }
+    return $accepted;
+}
+
+function paidOrderRevenueDate(array $order, ?DateTimeImmutable $start = null, ?DateTimeImmutable $end = null): ?string {
+    if (empty($order['paid_at'])) return null;
+    $paidAt = new DateTimeImmutable($order['paid_at']);
+    if (($start !== null && $paidAt < $start) || ($end !== null && $paidAt >= $end)) return null;
+    return $paidAt->setTimezone(new DateTimeZone('Asia/Manila'))->format('Y-m-d');
 }
 
 /**
- * Build the transaction ledger before monthly aggregation.
+ * Reconcile sales and return one revenue total per observed month.
  * An explicit system order ID links an import to the paid order total.
  */
 function reconcileForecastRevenue(array $imports, array $system): array {
-    $records = [];
+    $monthlyCents = [];
     $audit = ['imports' => [], 'systemRowsIncluded' => count($system), 'duplicatesExcluded' => 0, 'linkedImportRowsExcluded' => 0];
     $covered = [];
     $monthlyOnly = [];
@@ -45,8 +53,9 @@ function reconcileForecastRevenue(array $imports, array $system): array {
     $invoiceProductKinds = [];
     foreach ($system as $row) {
         $orders[strtolower((string)$row['systemOrderId'])] = $row;
-        $covered[substr((string)$row['date'], 0, 7)] = true;
-        $records[] = ['date' => $row['date'], 'salesAmount' => $row['salesAmount']];
+        $month = substr((string)$row['date'], 0, 7);
+        $covered[$month] = true;
+        $monthlyCents[$month] = ($monthlyCents[$month] ?? 0) + (int)round($row['salesAmount'] * 100);
     }
 
     foreach ($imports as $import) {
@@ -65,7 +74,7 @@ function reconcileForecastRevenue(array $imports, array $system): array {
         $sourceMonths = [];
         $sourceUnreferenced = [];
         foreach ($rows as $row) {
-            $date = (string)($row['transactionDate'] ?? $row['date'] ?? '');
+            $date = (string)($row['revenueDate'] ?? $row['transactionDate'] ?? $row['date'] ?? '');
             $month = substr($date, 0, 7);
             $summary = ($cleaned && !$transactions) || ($row['source'] ?? '') === 'Monthly Revenue worksheet';
             if (isset($monthlyOnly[$month]) || !empty($sourceMonths[$month])
@@ -112,7 +121,7 @@ function reconcileForecastRevenue(array $imports, array $system): array {
                 }
                 $sales[$key] = $identity;
             }
-            $records[] = ['date' => $date, 'salesAmount' => $amount];
+            $monthlyCents[$month] = ($monthlyCents[$month] ?? 0) + (int)round($amount * 100);
             ++$included;
         }
         foreach ($linked as $orderId => $cents) {
@@ -131,5 +140,10 @@ function reconcileForecastRevenue(array $imports, array $system): array {
             'months' => array_map('strval', array_keys($sourceMonths)),
         ];
     }
-    return ['records' => $records, 'audit' => $audit];
+    ksort($monthlyCents);
+    $monthlyRecords = [];
+    foreach ($monthlyCents as $month => $cents) {
+        $monthlyRecords[] = ['date' => $month . '-01', 'salesAmount' => $cents / 100.0];
+    }
+    return ['monthlyRecords' => $monthlyRecords, 'audit' => $audit];
 }

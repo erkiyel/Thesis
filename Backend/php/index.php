@@ -561,7 +561,7 @@ function completedSystemSales(): array {
         array_push($payments, ...selectAllRows('payments', 'order_id,payment_status,created_at', 'order_id=in.(' . $ids . ')&order=created_at.desc'));
     }
     $byId = [];
-    foreach (paidAndDeliveredOrders($deliveredOrders, $payments) as $order) $byId[(string)$order['id']] = $order;
+    foreach (paidOrders($deliveredOrders, $payments) as $order) $byId[(string)$order['id']] = $order;
     if (!$byId) return [];
     $medicineRows = selectAllRows('medicines', 'id,name');
     $medicineNames = [];
@@ -580,28 +580,28 @@ function completedSystemSales(): array {
     return $sales;
 }
 
-function completedSystemRevenue(?DateTimeImmutable $start = null, ?DateTimeImmutable $end = null): array {
-    $query = 'order_status=eq.delivered&order=created_at.asc,id.asc';
-    if ($start !== null && $end !== null) {
-        $query .= '&created_at=gte.' . rawurlencode($start->format(DATE_ATOM))
-            . '&created_at=lt.' . rawurlencode($end->format(DATE_ATOM));
-    }
-    $orders = selectAllRows('orders', 'id,order_status,total_amount,created_at', $query);
+function paidSystemRevenue(?DateTimeImmutable $start = null, ?DateTimeImmutable $end = null): array {
+    $orders = selectAllRows('orders', 'id,total_amount', 'order=id.asc');
     if (!$orders) return [];
     $byId = [];
     foreach ($orders as $order) $byId[(string)$order['id']] = $order;
     $payments = [];
     foreach (array_chunk(array_keys($byId), 100) as $orderIds) {
         $ids = implode(',', array_map(static fn(string $id): string => rawurlencode($id), $orderIds));
-        array_push($payments, ...selectAllRows('payments', 'order_id,payment_status,created_at', 'order_id=in.(' . $ids . ')&order=created_at.desc'));
+        array_push($payments, ...selectAllRows('payments', 'order_id,payment_status,paid_at', 'order_id=in.(' . $ids . ')&order=created_at.desc,id.desc'));
     }
-    $accepted = paidAndDeliveredOrders(array_values($byId), $payments);
-    return array_map(static fn(array $order): array => [
-        'date' => $order['created_at'] ?? null,
-        'salesAmount' => money($order['total_amount'] ?? 0),
-        'source' => 'completed_system_order',
-        'systemOrderId' => (string)$order['id'],
-    ], $accepted);
+    $sales = [];
+    foreach (paidOrders(array_values($byId), $payments) as $order) {
+        $date = paidOrderRevenueDate($order, $start, $end);
+        if ($date === null) continue;
+        $sales[] = [
+            'date' => $date,
+            'salesAmount' => money($order['total_amount'] ?? 0),
+            'source' => 'paid_system_order',
+            'systemOrderId' => (string)$order['id'],
+        ];
+    }
+    return $sales;
 }
 
 function systemSalesReport(string $period, DateTimeImmutable $date): array {
@@ -627,8 +627,8 @@ function systemSalesReport(string $period, DateTimeImmutable $date): array {
     }
     $orderCount = 0;
     $totalCents = 0;
-    foreach (completedSystemRevenue($start, $end) as $sale) {
-        $key = (new DateTimeImmutable($sale['date']))->setTimezone($date->getTimezone())->format($keyFormat);
+    foreach (paidSystemRevenue($start, $end) as $sale) {
+        $key = $period === 'yearly' ? substr($sale['date'], 0, 7) : $sale['date'];
         $cents = (int)round($sale['salesAmount'] * 100);
         $buckets[$key]['orderCount']++;
         $buckets[$key]['totalSales'] += $cents;
@@ -910,12 +910,18 @@ function route(string $method, string $path): void {
         }
         $updated = updateTable('orders', 'id=eq.' . rawurlencode($orderId), ['order_status' => $status]);
         if ($paymentStatus !== null) {
-            $payments = selectTable('payments', '*', 'order_id=eq.' . rawurlencode($orderId) . '&limit=1');
+            $payments = selectTable('payments', 'id', 'order_id=eq.' . rawurlencode($orderId) . '&order=created_at.desc,id.desc&limit=1');
             if ($payments) {
+                $paymentQuery = 'id=eq.' . rawurlencode((string)$payments[0]['id']);
                 $paymentData = ['payment_status' => $paymentStatus];
-                if ($paymentStatus === 'paid') $paymentData['paid_at'] = gmdate('c');
-                elseif (in_array($paymentStatus, ['unpaid', 'pending'], true)) $paymentData['paid_at'] = null;
-                updateTable('payments', 'id=eq.' . rawurlencode((string)$payments[0]['id']), $paymentData);
+                if ($paymentStatus === 'paid') {
+                    $paymentData['paid_at'] = gmdate('c');
+                    // A repeated Paid update must preserve the original payment date.
+                    supabaseRequest('/rest/v1/payments?' . $paymentQuery . '&or=(payment_status.neq.paid,payment_status.is.null)', 'PATCH', $paymentData);
+                } else {
+                    if (in_array($paymentStatus, ['unpaid', 'pending'], true)) $paymentData['paid_at'] = null;
+                    updateTable('payments', $paymentQuery, $paymentData);
+                }
             }
         }
         if (isset($input['location']) || isset($input['estimatedDelivery']) || isset($input['notes'])) {
@@ -992,16 +998,26 @@ function route(string $method, string $path): void {
         $rawHorizon = $input['horizon'] ?? 3;
         if (!(is_int($rawHorizon) || (is_string($rawHorizon) && preg_match('/^\\d+$/', $rawHorizon))) || !in_array((int)$rawHorizon, [1, 3, 6, 12], true)) fail(400, 'Choose a forecast horizon of 1, 3, 6, or 12 months.');
         $horizon = (int)$rawHorizon;
-        $imports = selectAllRows('forecast_imports', 'id,file_name,review_status,source_columns,source_sha256,forecast_records,transaction_records', 'review_status=in.(approved,test_only)&order=created_at.asc,id.asc');
+        $source = $input['source'] ?? 'all';
+        $importId = in_array($source, ['all', 'system'], true) ? null : requireUuid($source, 'Historical import');
+        $imports = $source === 'system' ? [] : selectAllRows('forecast_imports', 'id,file_name,review_status,source_columns,source_sha256,forecast_records,transaction_records', 'review_status=in.(approved,test_only)&order=created_at.asc,id.asc');
+        if ($importId !== null) {
+            $selected = array_values(array_filter($imports, static fn(array $row): bool => $row['id'] === $importId && $row['review_status'] === 'approved'));
+            if (!$selected) fail(422, 'Choose an approved workbook for forecasting.');
+            $imports = [...$selected, ...array_filter($imports, static fn(array $row): bool => $row['review_status'] === 'test_only')];
+        }
         try {
-            $consolidated = reconcileForecastRevenue($imports, completedSystemRevenue());
+            $consolidated = reconcileForecastRevenue($imports, paidSystemRevenue());
         } catch (DomainException $error) {
             fail(422, $error->getMessage());
+        }
+        if ($importId !== null && !$consolidated['audit']['imports']) {
+            fail(422, 'This workbook matches a workbook marked Test only. Choose a different approved workbook.');
         }
         $result = runForecastEngine([
             'action' => 'revenue_forecast',
             'horizon' => $horizon,
-            'records' => $consolidated['records'],
+            'records' => $consolidated['monthlyRecords'],
         ]);
         $result['sourceAudit'] = $consolidated['audit'];
         $run = insertTable('forecast_runs', [
@@ -1157,7 +1173,16 @@ function route(string $method, string $path): void {
     }
     if ($path === '/admin/forecasts/imports' && $method === 'GET') {
         requireManagerOrAdmin();
-        $rows = selectAllRows('forecast_imports', 'id,file_name,raw_row_count,valid_row_count,invalid_row_count,duplicate_row_count,created_at,review_status', 'order=created_at.desc,id.desc');
+        $columns = 'id,file_name,raw_row_count,valid_row_count,invalid_row_count,duplicate_row_count,created_at';
+        $order = 'order=created_at.desc,id.desc';
+        $reviewAvailable = true;
+        try {
+            $rows = selectAllRows('forecast_imports', $columns . ',review_status', $order);
+        } catch (ApiException $error) {
+            if (!str_contains($error->getMessage(), 'column forecast_imports.review_status does not exist')) throw $error;
+            $rows = selectAllRows('forecast_imports', $columns, $order);
+            $reviewAvailable = false;
+        }
         $imports = array_map(static fn(array $row): array => [
             'id' => (string)$row['id'],
             'fileName' => (string)$row['file_name'],
@@ -1165,10 +1190,10 @@ function route(string $method, string $path): void {
             'validRows' => (int)$row['valid_row_count'],
             'invalidRows' => (int)$row['invalid_row_count'],
             'duplicateRows' => (int)$row['duplicate_row_count'],
-            'reviewStatus' => (string)$row['review_status'],
+            'reviewStatus' => $row['review_status'] ?? 'pending',
             'createdAt' => $row['created_at'] ?? null,
         ], $rows);
-        respond(['imports' => $imports]);
+        respond(['imports' => $imports, 'reviewAvailable' => $reviewAvailable]);
     }
     if ($path === '/admin/dashboard' && $method === 'GET') {
         requireManagerOrAdmin();

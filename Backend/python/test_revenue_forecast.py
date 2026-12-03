@@ -21,6 +21,16 @@ def workbook_base64(headers, rows):
 
 
 class RevenueForecastTests(unittest.TestCase):
+    def test_import_uses_payment_month_when_column_is_present(self):
+        source = workbook_base64(
+            ["Date", "Payment Date", "Sales Amount"],
+            [["2026-11-15", "2026-12-01", 500], ["2026-11-20", None, 300]],
+        )
+        result = revenue.preview_excel(source)
+        self.assertEqual(revenue.aggregate_monthly(result["records"]), (["2026-12"], [500.0]))
+        self.assertEqual(result["invalidRows"], 1)
+        self.assertIn("Payment Date", result["errors"][0]["messages"][0])
+
     def test_import_preserves_source_rows_and_normalizes_valid_transactions(self):
         source = workbook_base64(
             ["Date", "Sales Amount", "Invoice", "Customer", "Product"],
