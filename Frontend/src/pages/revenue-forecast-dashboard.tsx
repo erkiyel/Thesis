@@ -76,6 +76,7 @@ export default function RevenueForecastDashboard({ role = 'admin' }: { role?: 'a
   const [previewing, setPreviewing] = useState(false);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState('');
+  const [importError, setImportError] = useState('');
 
   const revenueRuns = useMemo(() => runs.filter((run) => run.predictionTarget === 'monthly_sales_revenue_php'), [runs]);
   const selectedRun = revenueRuns.find((run) => run.id === selectedRunId) ?? revenueRuns[0] ?? null;
@@ -85,16 +86,14 @@ export default function RevenueForecastDashboard({ role = 'admin' }: { role?: 'a
 
   async function refresh() {
     setLoading(true);
+    setError('');
+    await Promise.all([refreshRuns(), refreshImportsOnly()]);
+  }
+
+  async function refreshRuns() {
     try {
-      setError('');
-      const [runResponse, importResponse] = await Promise.all([
-        apiRequest<unknown>('/admin/forecasts', { cache: 'no-store' }),
-        apiRequest<unknown>('/admin/forecasts/imports', { cache: 'no-store' }),
-      ]);
-      const availableRuns = parseRevenueRunsResponse(runResponse);
-      const availableImports = parseRevenueImportsResponse(importResponse);
+      const availableRuns = parseRevenueRunsResponse(await apiRequest<unknown>('/admin/forecasts', { cache: 'no-store' }));
       setRuns(availableRuns);
-      setImports(availableImports);
       setSelectedRunId((current) => availableRuns.some((run) => run.id === current) ? current : availableRuns.find((run) => run.predictionTarget === 'monthly_sales_revenue_php')?.id ?? '');
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Unable to load revenue forecast data.');
@@ -151,8 +150,12 @@ export default function RevenueForecastDashboard({ role = 'admin' }: { role?: 'a
   async function refreshImportsOnly() {
     try {
       setImports(parseRevenueImportsResponse(await apiRequest<unknown>('/admin/forecasts/imports', { cache: 'no-store' })));
+      setImportError('');
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Unable to refresh historical imports.');
+      const message = cause instanceof Error ? cause.message : 'Unable to refresh historical imports.';
+      setImportError(message.includes('column forecast_imports.review_status does not exist')
+        ? 'Historical import review is unavailable until the forecast import review migration is applied.'
+        : message);
     }
   }
 
@@ -163,6 +166,7 @@ export default function RevenueForecastDashboard({ role = 'admin' }: { role?: 'a
 
       <section className="rounded-2xl border border-border bg-card p-6 sm:p-8">
         <div className="flex items-start gap-4"><span className="flex size-10 items-center justify-center rounded-xl bg-secondary text-primary"><FileSpreadsheet size={18} /></span><div><h3 className="font-serif text-2xl font-extrabold">Historical revenue import</h3><p className="mt-2 text-sm text-muted-foreground">Use real transaction rows with Date and Sales Amount (PHP). Quantity Sold is not required or used.</p></div></div>
+        {importError && <p role="alert" className="mt-4 text-sm text-destructive">{importError}</p>}
         <div className="mt-5 flex flex-wrap items-end gap-4"><label className="grid gap-2 text-xs font-semibold text-muted-foreground">Revenue workbook (.xlsx)<Input type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={(event) => void chooseFile(event)} /></label>{previewing && <span role="status" className="text-sm text-muted-foreground">Validating source rows…</span>}{preview?.valid && <span role="status" className="text-sm text-emerald-700">{preview.validRows.toLocaleString()} included rows{preview.duplicateUpload ? ' · this workbook was already imported' : ' · saved as source import'}</span>}</div>
         <p className="mt-4 text-sm text-muted-foreground">Forecasts use approved imports and paid, delivered system sales. Approve verified real sales after checking overlap. For sales represented by a system order, include its System Order ID. Use invoice line IDs when one invoice has repeated product lines.</p>
         {imports.length > 0 && <ul className="mt-3 space-y-2">{imports.map((item) => <li key={item.id} className="flex flex-wrap items-center justify-between gap-2 border-b border-border py-2 text-sm">
