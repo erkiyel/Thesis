@@ -21,6 +21,14 @@ def workbook_base64(headers, rows):
 
 
 class RevenueForecastTests(unittest.TestCase):
+    def test_short_latest_segment_identifies_missing_months(self):
+        records = [
+            {"date": f"2026-{month:02d}-01", "salesAmount": 100}
+            for month in [5, 6, 7, 8, 9, 12]
+        ]
+        with self.assertRaisesRegex(ValueError, r"ending in 2026-12.*missing months: 2026-10, 2026-11"):
+            revenue.forecast(records, 3)
+
     def test_import_uses_payment_month_when_column_is_present(self):
         source = workbook_base64(
             ["Date", "Payment Date", "Sales Amount"],
