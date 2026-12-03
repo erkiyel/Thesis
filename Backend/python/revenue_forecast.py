@@ -589,7 +589,14 @@ def forecast(
     values = [combined[month] for month in training_months]
     training_start_ordinal = month_number(training_months[0])
     if len(values) < MIN_MONTHS:
-        raise ValueError(f"Insufficient consecutive monthly revenue history: {len(values)} observed months; at least {MIN_MONTHS} are required. Missing months are not treated as zero.")
+        latest = month_number(months[-1])
+        required_months = [month_label(ordinal) for ordinal in range(latest - MIN_MONTHS + 1, latest + 1)]
+        missing = [month for month in required_months if month not in combined]
+        raise ValueError(
+            f"The selected sales sources provide {len(training_months)} consecutive revenue "
+            f"month(s) ending in {months[-1]}. Forecasting requires {MIN_MONTHS}. "
+            f"Add or approve verified sales records for the missing months: {', '.join(missing)}."
+        )
 
     totals = dict(combined)
     one_step = one_step_evaluation(months, totals, detailed_diagnostics)

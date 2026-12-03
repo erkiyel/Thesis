@@ -78,6 +78,7 @@ export default function RevenueForecastDashboard({ role = 'admin' }: { role?: 'a
   const [previewing, setPreviewing] = useState(false);
   const [running, setRunning] = useState(false);
   const [error, setError] = useState('');
+  const [forecastError, setForecastError] = useState('');
   const [importError, setImportError] = useState('');
   const canUseWorkbooks = reviewAvailable === true && !importError;
   const requestedSource = selectedSource ?? (reviewAvailable === false ? 'system' : 'all');
@@ -134,6 +135,7 @@ export default function RevenueForecastDashboard({ role = 'admin' }: { role?: 'a
   async function runForecast() {
     if (!source) return;
     setRunning(true); setError('');
+    setForecastError('');
     try {
       const response = await apiRequest<unknown>('/admin/forecasts/run', { method: 'POST', body: JSON.stringify({ horizon, source }) });
       const result = normalizeRevenueRun(response, 0);
@@ -142,7 +144,7 @@ export default function RevenueForecastDashboard({ role = 'admin' }: { role?: 'a
       setSelectedRunId(result.id);
       await refreshImportsOnly();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : 'Unable to generate the revenue forecast.');
+      setForecastError(cause instanceof Error ? cause.message : 'Unable to generate the revenue forecast.');
     } finally { setRunning(false); }
   }
 
@@ -191,6 +193,7 @@ export default function RevenueForecastDashboard({ role = 'admin' }: { role?: 'a
             </option>)}
           </select>
         </label>
+        {source === 'all' && !imports.some((item) => item.reviewStatus === 'approved') && <p className="mt-2 text-sm text-muted-foreground">No workbooks are approved. This source currently includes paid system sales only.</p>}
         {canUseWorkbooks && imports.some((item) => item.reviewStatus === 'pending') && <p className="mt-2 text-sm text-muted-foreground">To select a pending workbook, set its review status below to Approved for forecasting.</p>}
         <div className="mt-5 flex flex-wrap items-end gap-4"><label className="grid gap-2 text-xs font-semibold text-muted-foreground">Revenue workbook (.xlsx)<Input type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={(event) => void chooseFile(event)} /></label>{previewing && <span role="status" className="text-sm text-muted-foreground">Validating source rows…</span>}{preview?.valid && <span role="status" className="text-sm text-emerald-700">{preview.validRows.toLocaleString()} included rows{preview.duplicateUpload ? ' · this workbook was already imported' : ' · saved as source import'}</span>}</div>
         <p className="mt-4 text-sm text-muted-foreground">Forecasts use approved imports and paid system sales. System sales count in the payment month at every delivery status. Approve verified real sales after checking overlap. For sales represented by a system order, include its System Order ID. Use invoice line IDs when one invoice has repeated product lines.</p>
@@ -208,11 +211,13 @@ export default function RevenueForecastDashboard({ role = 'admin' }: { role?: 'a
       <section className="rounded-2xl border border-border bg-card p-6 sm:p-8">
         <div className="flex flex-wrap items-end justify-between gap-4"><div className="flex items-start gap-4"><span className="flex size-10 items-center justify-center rounded-xl bg-secondary text-primary"><BrainCircuit size={18} /></span><div><p className="font-mono text-[10px] uppercase tracking-[0.16em] text-muted-foreground">XGBoost Regressor</p><h3 className="mt-2 font-serif text-2xl font-extrabold">Generate a revenue forecast</h3></div></div><div className="flex items-end gap-3"><label className="grid gap-1 text-xs font-medium">Horizon<select value={horizon} onChange={(event) => setHorizon(Number(event.target.value))} className="h-10 rounded-md border border-input bg-background px-3 text-sm">{[1, 3, 6, 12].map((months) => <option key={months} value={months}>{months} months</option>)}</select></label><Button type="button" disabled={!source || running || previewing || reviewing} onClick={() => void runForecast()}>{running ? 'Evaluating…' : 'Run forecast'} <TrendingUp size={16} /></Button></div></div>
          <p className="mt-3 text-xs text-muted-foreground">Requires at least 4 consecutive observed monthly revenue totals to train. Four months is a minimum, not a reliability guarantee. Walk-forward comparisons use only valid chronological test folds; metrics are omitted when a separate test is unavailable. Missing months are not assumed to be zero.</p>
+        {forecastError && <p role="alert" className="mt-3 rounded-lg border border-destructive/25 bg-destructive/5 px-4 py-3 text-sm text-destructive">Forecast generation failed. {forecastError}</p>}
         {(running || previewing) && <p role="status" aria-live="polite" className="mt-3 text-sm text-muted-foreground">{running ? 'Running chronological evaluation and saving the forecast…' : 'Validating the revenue workbook…'}</p>}
       </section>
 
       {selectedRun ? <>
         <section className="rounded-2xl border border-border bg-card p-6 sm:p-8">
+          {forecastError && <p className="mb-4 text-sm text-muted-foreground">Showing a previously saved forecast. The latest attempt did not produce a new run.</p>}
           <div className="flex flex-wrap items-start justify-between gap-4"><div><p className="font-mono text-[10px] uppercase tracking-[0.16em] text-muted-foreground">Selected run</p><h3 className="mt-2 font-serif text-2xl font-extrabold">Forecast summary</h3><p className="mt-1 text-sm text-muted-foreground">{selectedRun.historicalStartDate ?? '—'} through {selectedRun.historicalEndDate ?? '—'} · {selectedRun.forecastHorizon}-month horizon · {evaluationLabel(selectedRun)}</p></div><span className="rounded-full bg-secondary px-3 py-1 text-xs font-semibold">{selectedRun.modelLabel}</span></div>
           <div className="mt-5 grid gap-3 sm:grid-cols-3"><MetricCard name="MAE" value={selectedRun.metrics.mae} /><MetricCard name="MAPE" value={selectedRun.metrics.mape} /><MetricCard name="RMSE" value={selectedRun.metrics.rmse} /></div>
           <aside role="note" aria-label="Forecast limitations" className="mt-4 flex items-start gap-3 rounded-xl border border-amber-500/30 bg-amber-500/5 p-4 text-sm leading-6 text-amber-950"><Info aria-hidden="true" className="mt-1 size-4 shrink-0 text-amber-700" /><p>AI can make mistakes. Revenue forecasts are estimates based on limited historical sales data and may differ significantly from actual results. These predictions should be used as supplementary planning information, not as the sole basis for business decisions. Historical evaluation results do not guarantee the accuracy of future forecasts.</p></aside>
