@@ -443,6 +443,7 @@ def preview_cleaned_workbook(excel_base64: str) -> dict:
         normalized = [normalize(value) for value in headers]
         aliases = {
             "date": {"date", "transaction date"},
+            "payment_date": {"payment date", "paid date", "paid at", "date paid"},
             "client": {"client name", "customer name", "account name"},
             "product": {"medicine product remarks", "medicine product", "product name", "medicine name"},
             "customer_type": {"customer type", "customer category"},
@@ -468,7 +469,9 @@ def preview_cleaned_workbook(excel_base64: str) -> dict:
         return normalized, indexes
 
     _, sales_indexes = header_indexes("Clean Sales Records")
-    required_fields = ("date", "client", "product", "customer_type", "po", "si", "dr", "sales_amount", "import_status")
+    has_payment_date = sales_indexes["payment_date"] >= 0
+    revenue_date_field = "payment_date" if has_payment_date else "date"
+    required_fields = (revenue_date_field, "client", "product", "customer_type", "po", "si", "dr", "sales_amount", "import_status")
     if any(sales_indexes.get(key, -1) < 0 for key in required_fields):
         workbook.close()
         raise ValueError("Clean Sales Records is missing one or more required transaction columns.")
@@ -498,6 +501,7 @@ def preview_cleaned_workbook(excel_base64: str) -> dict:
         amount = parse_amount(get(row, "sales_amount"))
         raw_date = get(row, "date")
         transaction_date = parse_date_value(raw_date)
+        revenue_date = parse_date_value(get(row, "payment_date")) if has_payment_date else transaction_date
         note = str(get(row, "quality_notes") or "").strip() or None
         if status == "review excluded":
             flagged_review_rows.append({
@@ -511,8 +515,9 @@ def preview_cleaned_workbook(excel_base64: str) -> dict:
             })
         if amount is None and status == "included":
             errors.append({"sheet": "Clean Sales Records", "row": row_number, "messages": ["Sales Amount is blank or invalid; it is not treated as zero."]})
-        if status == "included" and transaction_date is None:
-            errors.append({"sheet": "Clean Sales Records", "row": row_number, "messages": ["An Included record has a missing or invalid transaction date."]})
+        if status == "included" and revenue_date is None:
+            label = "payment date" if has_payment_date else "transaction date"
+            errors.append({"sheet": "Clean Sales Records", "row": row_number, "messages": [f"An Included record has a missing or invalid {label}."]})
         if status not in {"included", "review excluded", "possible duplicate excluded"}:
             errors.append({"sheet": "Clean Sales Records", "row": row_number, "messages": ["Import Status is not a recognized value."]})
         if status not in imported_statuses or (amount is None and status == "included"):
@@ -557,6 +562,7 @@ def preview_cleaned_workbook(excel_base64: str) -> dict:
             exact_fingerprints.add(fingerprint)
         transaction = {
             "transactionDate": transaction_date.isoformat() if transaction_date else None,
+            "revenueDate": revenue_date.isoformat() if revenue_date else None,
             "clientName": client,
             "productDescription": product,
             "customerType": customer_type,
@@ -582,8 +588,8 @@ def preview_cleaned_workbook(excel_base64: str) -> dict:
             "sourceRecord": source_payload,
         }
         transactions.append(transaction)
-        if status == "included" and transaction_date is not None:
-            month = transaction_date.strftime("%Y-%m")
+        if status == "included" and revenue_date is not None:
+            month = revenue_date.strftime("%Y-%m")
             computed_monthly[month] = computed_monthly.get(month, Decimal("0.00")) + amount
             computed_counts[month] = computed_counts.get(month, 0) + 1
 
@@ -639,6 +645,14 @@ def preview_cleaned_workbook(excel_base64: str) -> dict:
                 "transactionRecordCount": included_count or None,
                 "monthlySheetRecordCount": entry["records"],
             })
+    for month in sorted(computed_monthly.keys() - seen_months):
+        reconciliation.append({
+            "month": month,
+            "transactionRevenue": float(computed_monthly[month]),
+            "monthlySheetRevenue": None,
+            "transactionRecordCount": computed_counts[month],
+            "monthlySheetRecordCount": None,
+        })
 
     error_list = errors + monthly_errors
     included = [row for row in transactions if normalize(row["importStatus"]) == "included"]
@@ -671,8 +685,8 @@ def preview_cleaned_workbook(excel_base64: str) -> dict:
         "referenceDocumentRows": row_count_by_sheet.get("Reference Documents", 0),
         "excludedCancellationRows": row_count_by_sheet.get("Excluded Cancellations", 0),
         "statusCounts": status_counts,
-        "historicalStartDate": min((row["transactionDate"] for row in included if row["transactionDate"]), default=None),
-        "historicalEndDate": max((row["transactionDate"] for row in included if row["transactionDate"]), default=None),
+        "historicalStartDate": min((row["revenueDate"] for row in included if row["revenueDate"]), default=None),
+        "historicalEndDate": max((row["revenueDate"] for row in included if row["revenueDate"]), default=None),
         "observedMonths": len(forecast_records),
         "missingMonths": monthly_missing,
         "preview": [row for row in transactions if normalize(row["importStatus"]) == "included"][:20],

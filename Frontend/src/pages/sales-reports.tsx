@@ -40,7 +40,7 @@ export default function SalesReportsPage({ role }: { role: 'admin' | 'manager' }
     <AppShell role={role} title="Sales reports" eyebrow={role === 'admin' ? 'Operations workspace' : 'Manager workspace'}>
       <section className="page-enter space-y-6">
         <p className="text-sm text-muted-foreground">
-          Sales include paid and delivered website orders, grouped by the date the order was placed in Philippine time. Weeks run Monday to Sunday.
+          Sales include paid website orders at every delivery status and are grouped by payment date in Philippine time. Weeks run Monday to Sunday.
         </p>
         <div className="flex flex-wrap items-end gap-4">
           <fieldset>
@@ -83,7 +83,7 @@ export default function SalesReportsPage({ role }: { role: 'admin' | 'manager' }
                   </div>
                 ))}
               </dl>
-              {report.orderCount === 0 && <p className="text-sm text-muted-foreground">No paid and delivered orders were placed in this period.</p>}
+              {report.orderCount === 0 && <p className="text-sm text-muted-foreground">No paid orders have a payment date in this period.</p>}
               {period !== 'daily' && (
                 <div className="overflow-x-auto rounded-xl border border-border bg-card">
                   <table className="w-full text-sm">

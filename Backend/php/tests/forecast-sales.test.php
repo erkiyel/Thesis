@@ -47,13 +47,10 @@ $result = reconcileForecastRevenue([
     workbook('test', 'test_only', [$test], 'test-hash'),
     workbook('test-copy', 'approved', [$test], 'test-hash'),
 ], $system);
-$months = [];
-foreach ($result['records'] as $row) {
-    $month = substr($row['date'], 0, 7);
-    $months[$month] = ($months[$month] ?? 0.0) + $row['salesAmount'];
-}
-ksort($months);
-checkSame(['2024-02' => 200.0, '2025-04' => 205.0], $months);
+checkSame([
+    ['date' => '2024-02-01', 'salesAmount' => 200.0],
+    ['date' => '2025-04-01', 'salesAmount' => 205.0],
+], $result['monthlyRecords']);
 checkSame(['first', 'second', 'clean'], array_column($result['audit']['imports'], 'id'));
 checkSame(1, $result['audit']['systemRowsIncluded']);
 checkSame(1, $result['audit']['duplicatesExcluded']);
@@ -74,4 +71,30 @@ $anonymous = workbook('anonymous', 'approved', [['date' => '2025-04-05', 'salesA
 checkConflict([$anonymous], $system, 'without references');
 checkConflict([$anonymous, $second], [], 'without references');
 
-echo "Forecast sales reconciliation passed 14 checks.\n";
+$novemberOrder = ['id' => 'november-order', 'created_at' => '2026-11-15T00:00:00+00:00', 'order_status' => 'delivered'];
+$payment = ['order_id' => 'november-order', 'payment_status' => 'paid', 'paid_at' => '2026-11-30T16:00:00+00:00'];
+$manila = new DateTimeZone('Asia/Manila');
+$december = new DateTimeImmutable('2026-12-01', $manila);
+$january = new DateTimeImmutable('2027-01-01', $manila);
+[$accepted] = paidOrders([$novemberOrder], [$payment]);
+checkSame('2026-12-01', paidOrderRevenueDate($accepted, $december, $january));
+checkSame(null, paidOrderRevenueDate($accepted, $december->modify('-1 month'), $december));
+checkSame(null, paidOrderRevenueDate(array_replace($accepted, ['paid_at' => null])));
+foreach (['pending', 'processing', 'delivered'] as $status) {
+    $order = array_replace($novemberOrder, ['order_status' => $status]);
+    checkSame([$order + ['paid_at' => $payment['paid_at']]], paidOrders([$order], [$payment]));
+    checkSame([], paidOrders([$order], [array_replace($payment, ['payment_status' => 'unpaid'])]));
+}
+foreach (['pending', 'refunded'] as $status) {
+    checkSame([], paidOrders([$novemberOrder], [array_replace($payment, ['payment_status' => $status]), $payment]));
+}
+
+$paidWorkbook = $clean;
+$paidWorkbook['transaction_records'] = [[
+    'transactionDate' => '2026-11-15', 'revenueDate' => '2026-12-02', 'salesAmount' => 25, 'siNumber' => 'INV-PAID',
+]];
+checkSame([['date' => '2026-12-01', 'salesAmount' => 125.0]], reconcileForecastRevenue([$paidWorkbook], [[
+    'date' => paidOrderRevenueDate($accepted), 'salesAmount' => 100, 'systemOrderId' => $accepted['id'],
+]])['monthlyRecords']);
+
+echo "Forecast sales reconciliation and payment rules passed 26 checks.\n";
