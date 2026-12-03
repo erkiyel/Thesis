@@ -580,7 +580,7 @@ function completedSystemSales(): array {
     return $sales;
 }
 
-function paidSystemRevenue(?DateTimeImmutable $start = null, ?DateTimeImmutable $end = null): array {
+function paidSystemRevenue(): array {
     $orders = selectAllRows('orders', 'id,total_amount', 'order=id.asc');
     if (!$orders) return [];
     $byId = [];
@@ -592,7 +592,7 @@ function paidSystemRevenue(?DateTimeImmutable $start = null, ?DateTimeImmutable 
     }
     $sales = [];
     foreach (paidOrders(array_values($byId), $payments) as $order) {
-        $date = paidOrderRevenueDate($order, $start, $end);
+        $date = paidOrderRevenueDate($order);
         if ($date === null) continue;
         $sales[] = [
             'date' => $date,
@@ -604,48 +604,8 @@ function paidSystemRevenue(?DateTimeImmutable $start = null, ?DateTimeImmutable 
     return $sales;
 }
 
-function systemSalesReport(string $period, DateTimeImmutable $date): array {
-    $start = match ($period) {
-        'daily' => $date,
-        'weekly' => $date->modify('monday this week'),
-        'monthly' => $date->modify('first day of this month'),
-        'yearly' => $date->setDate((int)$date->format('Y'), 1, 1),
-    };
-    $end = $start->modify(match ($period) {
-        'daily' => '+1 day',
-        'weekly' => '+1 week',
-        'monthly' => '+1 month',
-        'yearly' => '+1 year',
-    });
-    $step = $period === 'yearly' ? '+1 month' : '+1 day';
-    $keyFormat = $period === 'yearly' ? 'Y-m' : 'Y-m-d';
-    $buckets = [];
-    for ($bucket = $start; $bucket < $end; $bucket = $bucket->modify($step)) {
-        $buckets[$bucket->format($keyFormat)] = [
-            'date' => $bucket->format('Y-m-d'), 'orderCount' => 0, 'totalSales' => 0,
-        ];
-    }
-    $orderCount = 0;
-    $totalCents = 0;
-    foreach (paidSystemRevenue($start, $end) as $sale) {
-        $key = $period === 'yearly' ? substr($sale['date'], 0, 7) : $sale['date'];
-        $cents = (int)round($sale['salesAmount'] * 100);
-        $buckets[$key]['orderCount']++;
-        $buckets[$key]['totalSales'] += $cents;
-        $orderCount++;
-        $totalCents += $cents;
-    }
-    foreach ($buckets as &$bucket) $bucket['totalSales'] /= 100;
-    unset($bucket);
-
-    return [
-        'startDate' => $start->format('Y-m-d'),
-        'endDate' => $end->modify('-1 day')->format('Y-m-d'),
-        'orderCount' => $orderCount,
-        'totalSales' => $totalCents / 100,
-        'averageOrderValue' => $orderCount ? round($totalCents / $orderCount) / 100 : 0,
-        'breakdown' => array_values($buckets),
-    ];
+function forecastRevenueImports(): array {
+    return selectAllRows('forecast_imports', 'id,file_name,review_status,source_columns,source_sha256,forecast_records,transaction_records', 'review_status=in.(approved,test_only)&order=created_at.asc,id.asc');
 }
 
 function createClientAccount(array $input): array {
@@ -692,7 +652,20 @@ function route(string $method, string $path): void {
         if (!$date || $date->format('Y-m-d') !== $dateInput || $dateInput < '0001-01-01' || $date > $today) {
             fail(400, 'Choose a valid sales report date up to today.');
         }
-        respond(systemSalesReport($period, $date));
+        $workbooksAvailable = true;
+        try {
+            $imports = forecastRevenueImports();
+        } catch (ApiException $error) {
+            if (!str_contains($error->getMessage(), 'column forecast_imports.review_status does not exist')) throw $error;
+            $imports = [];
+            $workbooksAvailable = false;
+        }
+        try {
+            $reconciled = reconcileForecastRevenue($imports, paidSystemRevenue());
+        } catch (DomainException $error) {
+            fail(422, $error->getMessage());
+        }
+        respond(salesReport($period, $date, $reconciled['entries'], $workbooksAvailable));
     }
 
     if ($path === '/admin/approvals' && $method === 'GET') {
@@ -1000,7 +973,7 @@ function route(string $method, string $path): void {
         $horizon = (int)$rawHorizon;
         $source = $input['source'] ?? 'all';
         $importId = in_array($source, ['all', 'system'], true) ? null : requireUuid($source, 'Historical import');
-        $imports = $source === 'system' ? [] : selectAllRows('forecast_imports', 'id,file_name,review_status,source_columns,source_sha256,forecast_records,transaction_records', 'review_status=in.(approved,test_only)&order=created_at.asc,id.asc');
+        $imports = $source === 'system' ? [] : forecastRevenueImports();
         if ($importId !== null) {
             $selected = array_values(array_filter($imports, static fn(array $row): bool => $row['id'] === $importId && $row['review_status'] === 'approved'));
             if (!$selected) fail(422, 'Choose an approved workbook for forecasting.');

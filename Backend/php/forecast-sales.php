@@ -36,6 +36,7 @@ function paidOrderRevenueDate(array $order, ?DateTimeImmutable $start = null, ?D
  */
 function reconcileForecastRevenue(array $imports, array $system): array {
     $monthlyCents = [];
+    $entries = [];
     $audit = ['imports' => [], 'systemRowsIncluded' => count($system), 'duplicatesExcluded' => 0, 'linkedImportRowsExcluded' => 0];
     $covered = [];
     $monthlyOnly = [];
@@ -55,7 +56,9 @@ function reconcileForecastRevenue(array $imports, array $system): array {
         $orders[strtolower((string)$row['systemOrderId'])] = $row;
         $month = substr((string)$row['date'], 0, 7);
         $covered[$month] = true;
-        $monthlyCents[$month] = ($monthlyCents[$month] ?? 0) + (int)round($row['salesAmount'] * 100);
+        $cents = (int)round($row['salesAmount'] * 100);
+        $monthlyCents[$month] = ($monthlyCents[$month] ?? 0) + $cents;
+        $entries[] = ['date' => $row['date'], 'cents' => $cents, 'system' => true, 'monthOnly' => false];
     }
 
     foreach ($imports as $import) {
@@ -121,7 +124,9 @@ function reconcileForecastRevenue(array $imports, array $system): array {
                 }
                 $sales[$key] = $identity;
             }
-            $monthlyCents[$month] = ($monthlyCents[$month] ?? 0) + (int)round($amount * 100);
+            $cents = (int)round($amount * 100);
+            $monthlyCents[$month] = ($monthlyCents[$month] ?? 0) + $cents;
+            $entries[] = ['date' => $summary ? $month . '-01' : $date, 'cents' => $cents, 'system' => false, 'monthOnly' => $summary];
             ++$included;
         }
         foreach ($linked as $orderId => $cents) {
@@ -145,5 +150,70 @@ function reconcileForecastRevenue(array $imports, array $system): array {
     foreach ($monthlyCents as $month => $cents) {
         $monthlyRecords[] = ['date' => $month . '-01', 'salesAmount' => $cents / 100.0];
     }
-    return ['monthlyRecords' => $monthlyRecords, 'audit' => $audit];
+    return ['monthlyRecords' => $monthlyRecords, 'entries' => $entries, 'audit' => $audit];
+}
+
+function salesReport(string $period, DateTimeImmutable $date, array $entries, bool $workbooksAvailable): array {
+    $start = match ($period) {
+        'daily' => $date,
+        'weekly' => $date->modify('monday this week'),
+        'monthly' => $date->modify('first day of this month'),
+        'yearly' => $date->setDate((int)$date->format('Y'), 1, 1),
+    };
+    $end = $start->modify(match ($period) {
+        'daily' => '+1 day',
+        'weekly' => '+1 week',
+        'monthly' => '+1 month',
+        'yearly' => '+1 year',
+    });
+    $step = $period === 'yearly' ? '+1 month' : '+1 day';
+    $keyFormat = $period === 'yearly' ? 'Y-m' : 'Y-m-d';
+    $buckets = [];
+    for ($bucket = $start; $bucket < $end; $bucket = $bucket->modify($step)) {
+        $buckets[$bucket->format($keyFormat)] = [
+            'date' => $bucket->format('Y-m-d'), 'orderCount' => 0, 'totalSales' => 0, 'workbookSales' => 0,
+        ];
+    }
+    $orderCount = 0;
+    $systemCents = 0;
+    $workbookCents = 0;
+    $monthOnlyCents = 0;
+    $startDate = $start->format('Y-m-d');
+    $endDate = $end->format('Y-m-d');
+    foreach ($entries as $sale) {
+        if ($sale['date'] < $startDate || $sale['date'] >= $endDate) continue;
+        $cents = $sale['cents'];
+        if ($sale['monthOnly'] && $period !== 'yearly') {
+            if ($period === 'monthly') $monthOnlyCents += $cents;
+            continue;
+        }
+        $key = $period === 'yearly' ? substr($sale['date'], 0, 7) : $sale['date'];
+        $buckets[$key]['totalSales'] += $cents;
+        if ($sale['system']) {
+            $buckets[$key]['orderCount']++;
+            $orderCount++;
+            $systemCents += $cents;
+        } else {
+            $buckets[$key]['workbookSales'] += $cents;
+            $workbookCents += $cents;
+        }
+    }
+    foreach ($buckets as &$bucket) {
+        $bucket['totalSales'] /= 100;
+        $bucket['workbookSales'] /= 100;
+    }
+    unset($bucket);
+
+    return [
+        'startDate' => $startDate,
+        'endDate' => $end->modify('-1 day')->format('Y-m-d'),
+        'orderCount' => $orderCount,
+        'totalSales' => ($systemCents + $workbookCents + $monthOnlyCents) / 100,
+        'systemSales' => $systemCents / 100,
+        'workbookSales' => ($workbookCents + $monthOnlyCents) / 100,
+        'monthOnlySales' => $monthOnlyCents / 100,
+        'workbooksAvailable' => $workbooksAvailable,
+        'averageOrderValue' => $orderCount ? round($systemCents / $orderCount) / 100 : 0,
+        'breakdown' => array_values($buckets),
+    ];
 }
