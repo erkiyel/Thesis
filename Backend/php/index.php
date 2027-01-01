@@ -521,15 +521,22 @@ function runForecastEngine(array $payload): array {
     $configured = getenv('ONCOPHIL_PYTHON') ?: '';
     $venvPython = $backend . DIRECTORY_SEPARATOR . '.venv' . DIRECTORY_SEPARATOR . 'Scripts' . DIRECTORY_SEPARATOR . 'python.exe';
     $python = $configured !== '' ? $configured : (is_file($venvPython) ? $venvPython : 'python');
-    $process = proc_open([$python, $script], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $backend);
-    if (!is_resource($process)) throw new ApiException(503, 'Python forecasting could not be started. Contact the system administrator to check the server configuration.');
+    // Keep stderr out of the pipe that could fill while PHP waits for stdout.
+    $errorOutput = tmpfile();
+    if ($errorOutput === false) throw new ApiException(503, 'Python forecasting could not open its temporary error log.');
+    $process = proc_open([$python, $script], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => $errorOutput], $pipes, $backend);
+    if (!is_resource($process)) {
+        fclose($errorOutput);
+        throw new ApiException(503, 'Python forecasting could not be started. Contact the system administrator to check the server configuration.');
+    }
     fwrite($pipes[0], json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
     fclose($pipes[0]);
     $output = stream_get_contents($pipes[1]);
     fclose($pipes[1]);
-    $stderr = stream_get_contents($pipes[2]);
-    fclose($pipes[2]);
     $exitCode = proc_close($process);
+    rewind($errorOutput);
+    $stderr = stream_get_contents($errorOutput, 8192);
+    fclose($errorOutput);
     $decoded = is_string($output) ? json_decode($output, true) : null;
     if ($exitCode !== 0 || !is_array($decoded)) {
         error_log('Forecast process failed: ' . trim((string)$stderr));
@@ -967,6 +974,8 @@ function route(string $method, string $path): void {
     }
     if ($path === '/admin/forecasts/run' && $method === 'POST') {
         $admin = requireManagerOrAdmin();
+        $started = hrtime(true);
+        error_log('Revenue forecast request started.');
         $input = jsonBody();
         $rawHorizon = $input['horizon'] ?? 3;
         if (!(is_int($rawHorizon) || (is_string($rawHorizon) && preg_match('/^\\d+$/', $rawHorizon))) || !in_array((int)$rawHorizon, [1, 3, 6, 12], true)) fail(400, 'Choose a forecast horizon of 1, 3, 6, or 12 months.');
@@ -987,11 +996,13 @@ function route(string $method, string $path): void {
         if ($importId !== null && !$consolidated['audit']['imports']) {
             fail(422, 'This workbook matches a workbook marked Test only. Choose a different approved workbook.');
         }
+        error_log(sprintf('Revenue forecast input reconciled in %.2f seconds. Starting Python.', (hrtime(true) - $started) / 1e9));
         $result = runForecastEngine([
             'action' => 'revenue_forecast',
             'horizon' => $horizon,
             'records' => $consolidated['monthlyRecords'],
         ]);
+        error_log(sprintf('Revenue forecast Python returned after %.2f seconds. Saving results.', (hrtime(true) - $started) / 1e9));
         $result['sourceAudit'] = $consolidated['audit'];
         $run = insertTable('forecast_runs', [
             'generated_by' => $admin['id'],
@@ -1015,6 +1026,7 @@ function route(string $method, string $path): void {
         $result['id'] = (string)$run['id'];
         $result['createdAt'] = $run['created_at'] ?? null;
         $result['modelType'] = (string)$run['model_type'];
+        error_log(sprintf('Revenue forecast saved after %.2f seconds.', (hrtime(true) - $started) / 1e9));
         respond($result, 201);
     }
     if ($path === '/admin/forecasts' && $method === 'GET') {

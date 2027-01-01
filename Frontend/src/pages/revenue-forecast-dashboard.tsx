@@ -144,7 +144,9 @@ export default function RevenueForecastDashboard({ role = 'admin' }: { role?: 'a
       setSelectedRunId(result.id);
       await refreshImportsOnly();
     } catch (cause) {
-      setForecastError(cause instanceof Error ? cause.message : 'Unable to generate the revenue forecast.');
+      setForecastError(cause instanceof TypeError
+        ? 'The browser did not receive a response from the forecast server. Refresh Saved runs before retrying in case the forecast was saved.'
+        : cause instanceof Error ? cause.message : 'Unable to generate the revenue forecast.');
     } finally { setRunning(false); }
   }
 
@@ -217,7 +219,7 @@ export default function RevenueForecastDashboard({ role = 'admin' }: { role?: 'a
 
       {selectedRun ? <>
         <section className="rounded-2xl border border-border bg-card p-6 sm:p-8">
-          {forecastError && <p className="mb-4 text-sm text-muted-foreground">Showing a previously saved forecast. The latest attempt did not produce a new run.</p>}
+          {forecastError && <p className="mb-4 text-sm text-muted-foreground">Showing a saved forecast. Refresh Saved runs to check whether the latest request completed.</p>}
           <div className="flex flex-wrap items-start justify-between gap-4"><div><p className="font-mono text-[10px] uppercase tracking-[0.16em] text-muted-foreground">Selected run</p><h3 className="mt-2 font-serif text-2xl font-extrabold">Forecast summary</h3><p className="mt-1 text-sm text-muted-foreground">{selectedRun.historicalStartDate ?? '—'} through {selectedRun.historicalEndDate ?? '—'} · {selectedRun.forecastHorizon}-month horizon · {evaluationLabel(selectedRun)}</p></div><span className="rounded-full bg-secondary px-3 py-1 text-xs font-semibold">{selectedRun.modelLabel}</span></div>
           <div className="mt-5 grid gap-3 sm:grid-cols-3"><MetricCard name="MAE" value={selectedRun.metrics.mae} /><MetricCard name="MAPE" value={selectedRun.metrics.mape} /><MetricCard name="RMSE" value={selectedRun.metrics.rmse} /></div>
           <aside role="note" aria-label="Forecast limitations" className="mt-4 flex items-start gap-3 rounded-xl border border-amber-500/30 bg-amber-500/5 p-4 text-sm leading-6 text-amber-950"><Info aria-hidden="true" className="mt-1 size-4 shrink-0 text-amber-700" /><p>AI can make mistakes. Revenue forecasts are estimates based on limited historical sales data and may differ significantly from actual results. These predictions should be used as supplementary planning information, not as the sole basis for business decisions. Historical evaluation results do not guarantee the accuracy of future forecasts.</p></aside>
