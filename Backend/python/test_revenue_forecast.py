@@ -21,13 +21,33 @@ def workbook_base64(headers, rows):
 
 
 class RevenueForecastTests(unittest.TestCase):
-    def test_short_latest_segment_identifies_missing_months(self):
+    def test_sparse_history_fallback_forecasts_without_filling_missing_months(self):
         records = [
             {"date": f"2026-{month:02d}-01", "salesAmount": 100}
             for month in [5, 6, 7, 8, 9, 12]
         ]
-        with self.assertRaisesRegex(ValueError, r"ending in 2026-12.*missing months: 2026-10, 2026-11"):
-            revenue.forecast(records, 3)
+
+        class TestRegressor:
+            def fit(self, _x, y):
+                self.mean_ = float(np.mean(y))
+                return self
+
+            def predict(self, x):
+                return np.full(len(x), self.mean_)
+
+        with patch.object(revenue, "make_model", return_value=TestRegressor()):
+            result = revenue.forecast(records, 1)
+        self.assertTrue(result["sparseHistoryFallback"])
+        self.assertEqual(result["forecastMonthlyRevenue"], [{"period": "2027-01", "forecastRevenue": 100.0}])
+        self.assertEqual(result["missingMonths"], ["2026-10", "2026-11"])
+        self.assertFalse(result["evaluationAvailable"])
+        self.assertIsNone(result["metrics"]["mae"])
+        self.assertIn("Sparse-history fallback", result["dataLimitationWarning"])
+
+    def test_fewer_than_three_observed_months_remains_blocked(self):
+        records = [{"date": "2026-11-01", "salesAmount": 100}]
+        with self.assertRaisesRegex(ValueError, r"only 1 observed revenue month.*requires at least 3"):
+            revenue.forecast(records, 1)
 
     def test_import_uses_payment_month_when_column_is_present(self):
         source = workbook_base64(
@@ -38,6 +58,19 @@ class RevenueForecastTests(unittest.TestCase):
         self.assertEqual(revenue.aggregate_monthly(result["records"]), (["2026-12"], [500.0]))
         self.assertEqual(result["invalidRows"], 1)
         self.assertIn("Payment Date", result["errors"][0]["messages"][0])
+
+    def test_all_invalid_rows_return_validation_errors_without_dates(self):
+        source = workbook_base64(
+            ["Date", "Sales Amount"],
+            [["not-a-date", "not-an-amount"]],
+        )
+        result = revenue.preview_excel(source)
+        self.assertEqual(result["validRows"], 0)
+        self.assertEqual(result["invalidRows"], 1)
+        self.assertEqual(result["observedMonths"], 0)
+        self.assertEqual(result["historicalStartDate"], None)
+        self.assertEqual(result["historicalEndDate"], None)
+        self.assertEqual(len(result["errors"]), 1)
 
     def test_import_preserves_source_rows_and_normalizes_valid_transactions(self):
         source = workbook_base64(
@@ -73,21 +106,78 @@ class RevenueForecastTests(unittest.TestCase):
         self.assertEqual([row["invoiceLineId"] for row in result["records"]], ["1", "2"])
         self.assertEqual({row["systemOrderId"] for row in result["records"]}, {"order-1"})
 
-    def test_six_consecutive_months_have_three_lag_rows_and_no_three_month_holdout(self):
+    def test_six_consecutive_months_have_enough_history_for_a_three_month_holdout(self):
         amounts = [100, 120, 150, 200, 170, 250]
         records = [
             {"date": f"2026-{month:02d}-01", "salesAmount": amount}
             for month, amount in enumerate(amounts, start=6)
         ]
         result = revenue.forecast(records, 3)
-        self.assertEqual(result["trainingObservationCount"], 3)
-        self.assertEqual(result["evaluationAvailable"], False)
-        self.assertTrue(all(result["metrics"][metric] is None for metric in ("mae", "mape", "rmse")))
-        self.assertEqual(result["oneStepEvaluation"]["models"][0]["metrics"]["testObservations"], 2)
+        self.assertEqual(result["trainingObservationCount"], 5)
+        self.assertEqual(result["evaluationAvailable"], True)
+        self.assertEqual(result["metrics"]["testObservations"], 3)
+        self.assertEqual(result["oneStepEvaluation"]["models"][0]["metrics"]["testObservations"], 3)
         self.assertEqual(
             [row["period"] for row in result["forecastMonthlyRevenue"]],
             ["2026-12", "2027-01", "2027-02"],
         )
+
+    def test_horizon_comparisons_show_all_supported_forecast_lengths(self):
+        class TestRegressor:
+            def fit(self, _x, y):
+                self.mean_ = float(np.mean(y))
+                return self
+
+            def predict(self, x):
+                return np.full(len(x), self.mean_)
+
+        records = []
+        start = revenue.month_number("2024-01")
+        for index in range(18):
+            records.append({
+                "date": revenue.month_label(start + index) + "-01",
+                "salesAmount": 1000 + index * 20,
+            })
+        original_make_model = revenue.make_model
+        with patch.object(
+            revenue,
+            "make_model",
+            side_effect=lambda name: TestRegressor() if name in {"xgboost", "random_forest"} else original_make_model(name),
+        ):
+            result = revenue.forecast(records, 3)
+
+        comparisons = result["horizonComparisons"]
+        self.assertEqual([item["horizon"] for item in comparisons], [1, 3, 6, 12])
+        self.assertEqual([len(item["forecastMonthlyRevenue"]) for item in comparisons], [1, 3, 6, 12])
+        self.assertEqual([item["forecastMonthlyRevenue"][0]["period"] for item in comparisons], ["2025-07"] * 4)
+        self.assertEqual([item["selected"] for item in comparisons], [False, True, False, False])
+        self.assertEqual(next(item for item in comparisons if item["horizon"] == 3)["metrics"], result["metrics"])
+        self.assertTrue(all(item["totalForecastRevenue"] >= 0 for item in comparisons))
+        totals = [item["totalForecastRevenue"] for item in comparisons]
+        self.assertEqual(totals, sorted(totals))
+        self.assertLess(totals[0], totals[-1])
+        self.assertTrue(all(item["evaluationHorizon"] == item["horizon"] for item in comparisons))
+
+    def test_three_consecutive_months_are_the_minimum_forecast_context(self):
+        class TestRegressor:
+            def fit(self, _x, y):
+                self.mean_ = float(np.mean(y))
+                return self
+
+            def predict(self, x):
+                return np.full(len(x), self.mean_)
+
+        start = revenue.month_number("2026-01")
+        records = [
+            {"date": revenue.month_label(start + index) + "-01", "salesAmount": amount}
+            for index, amount in enumerate([100, 120, 150])
+        ]
+        with patch.object(revenue, "make_model", return_value=TestRegressor()):
+            result = revenue.forecast(records, 1)
+        self.assertEqual(result["minimumRequiredMonths"], 3)
+        self.assertEqual(result["trainingObservationCount"], 2)
+        self.assertEqual(result["forecastMonthlyRevenue"], [{"period": "2026-04", "forecastRevenue": 135.0}])
+        self.assertFalse(result["evaluationAvailable"])
 
     def test_monthly_aggregation_does_not_create_missing_zero_months(self):
         months, totals = revenue.aggregate_monthly([
@@ -132,7 +222,7 @@ class RevenueForecastTests(unittest.TestCase):
             result = revenue.forecast(records, 3)
         self.assertEqual(result["historicalStartDate"], "2025-01-01")
         self.assertEqual(result["historicalEndDate"], "2025-12-01")
-        self.assertEqual(result["trainingObservationCount"], 5)
+        self.assertEqual(result["trainingObservationCount"], 9)
         self.assertEqual(result["testObservationCount"], 0)
         self.assertIsNone(result["metrics"]["mae"])
         self.assertIsNone(result["metrics"]["mape"])
@@ -156,8 +246,8 @@ class RevenueForecastTests(unittest.TestCase):
         ]
         with patch.object(revenue, "make_model", return_value=TestRegressor()):
             result = revenue.forecast(records, 3)
-        self.assertEqual(result["minimumRequiredMonths"], 4)
-        self.assertEqual(result["trainingObservationCount"], 1)
+        self.assertEqual(result["minimumRequiredMonths"], 3)
+        self.assertEqual(result["trainingObservationCount"], 3)
         self.assertEqual(result["testObservationCount"], 0)
         self.assertTrue(all(item["forecastRevenue"] >= 0 for item in result["forecastMonthlyRevenue"]))
         self.assertTrue(all(model["metrics"]["mae"] is None for model in result["modelComparisons"]))
@@ -187,12 +277,12 @@ class RevenueForecastTests(unittest.TestCase):
         self.assertEqual(result["modelType"], "xgboost")
         self.assertEqual(result["evaluationMethod"], "fixed_origin_recursive_horizon")
         self.assertEqual(result["evaluationHorizon"], 3)
-        self.assertEqual(result["metrics"]["testObservations"], 12)
-        self.assertEqual({row["metrics"]["testObservations"] for row in result["modelComparisons"]}, {12})
+        self.assertEqual(result["metrics"]["testObservations"], 15)
+        self.assertEqual({row["metrics"]["testObservations"] for row in result["modelComparisons"]}, {15})
         self.assertEqual({(row["evaluationPeriodStart"], row["evaluationPeriodEnd"]) for row in result["modelComparisons"]}, {(result["evaluationPeriodStart"], result["evaluationPeriodEnd"])})
         xgb = next(row for row in result["modelComparisons"] if row["modelType"] == "xgboost")
-        self.assertEqual(len(xgb["evaluationPredictions"]), 12)
-        self.assertEqual(xgb["evaluationExecution"]["evaluationFolds"], 4)
+        self.assertEqual(len(xgb["evaluationPredictions"]), 15)
+        self.assertEqual(xgb["evaluationExecution"]["evaluationFolds"], 5)
         self.assertEqual(xgb["evaluationExecution"]["fitCountPerFold"], 1)
         self.assertEqual(xgb["evaluationExecution"]["strategy"], "fixed_origin_single_fit_recursive")
         self.assertFalse(xgb["evaluationExecution"]["fallbackUsed"])
@@ -217,10 +307,10 @@ class RevenueForecastTests(unittest.TestCase):
         with patch.object(revenue, "make_model", return_value=TestRegressor()):
             result = revenue.forecast(records, 3)
         naive = next(model for model in result["oneStepEvaluation"]["models"] if model["modelType"] == "naive")
-        self.assertEqual([row["period"] for row in naive["evaluationPredictions"]], ["2026-05", "2026-06", "2026-07", "2026-08", "2026-09"])
-        self.assertEqual([row["predictedRevenue"] for row in naive["evaluationPredictions"]], actuals[3:-1])
+        self.assertEqual([row["period"] for row in naive["evaluationPredictions"]], ["2026-04", "2026-05", "2026-06", "2026-07", "2026-08", "2026-09"])
+        self.assertEqual([row["predictedRevenue"] for row in naive["evaluationPredictions"]], actuals[2:-1])
         xgb = next(model for model in result["oneStepEvaluation"]["models"] if model["modelType"] == "xgboost")
-        self.assertEqual(xgb["evaluationExecution"]["fitCount"], 5)
+        self.assertEqual(xgb["evaluationExecution"]["fitCount"], 6)
         self.assertTrue(all(
             [row["period"] for row in model["evaluationPredictions"]]
             == [row["period"] for row in naive["evaluationPredictions"]]
@@ -249,8 +339,8 @@ class RevenueForecastTests(unittest.TestCase):
         with patch.object(revenue, "make_model", return_value=TestRegressor()):
             result = revenue.forecast(records, 3)
         xgb = next(model for model in result["oneStepEvaluation"]["models"] if model["modelType"] == "xgboost")
-        self.assertEqual([row["period"] for row in xgb["evaluationPredictions"]], ["2025-05", "2025-06", "2025-07"])
-        self.assertNotIn("2025-09", [row["period"] for row in xgb["evaluationPredictions"]])
+        self.assertEqual([row["period"] for row in xgb["evaluationPredictions"]], ["2025-04", "2025-05", "2025-06", "2025-07", "2025-12"])
+        self.assertNotIn("2025-08", [row["period"] for row in xgb["evaluationPredictions"]])
 
     def test_two_month_fixed_origin_evaluation_can_be_separated_from_future_horizon(self):
         records = []

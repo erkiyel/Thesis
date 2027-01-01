@@ -436,6 +436,73 @@ function loadOrderDetails(array $order): array {
     ] : [], $trackingOutput);
 }
 
+/** Fetch related rows for many orders in bounded requests instead of one request per order. */
+function selectRowsByIds(string $table, string $select, string $column, array $ids, string $suffix = ''): array {
+    $normalized = array_values(array_unique(array_filter(array_map(static fn(mixed $id): string => trim((string)$id), $ids), static fn(string $id): bool => $id !== '')));
+    $rows = [];
+    foreach (array_chunk($normalized, 100) as $chunk) {
+        $query = $column . '=in.(' . implode(',', array_map('rawurlencode', $chunk)) . ')';
+        if ($suffix !== '') $query .= '&' . $suffix;
+        array_push($rows, ...selectTable($table, $select, $query));
+    }
+    return $rows;
+}
+
+function loadOrdersWithDetails(array $orders): array {
+    if (!$orders) return [];
+    $orderIds = array_map(static fn(array $order): string => (string)($order['id'] ?? ''), $orders);
+    $itemRows = selectRowsByIds('order_items', 'id,order_id,medicine_id,quantity,unit_price', 'order_id', $orderIds, 'order=id.asc');
+    $medicineIds = array_values(array_filter(array_map(static fn(array $item): ?string => isset($item['medicine_id']) ? (string)$item['medicine_id'] : null, $itemRows)));
+    $medicineMap = [];
+    foreach (selectRowsByIds('medicines', 'id,name,price', 'id', $medicineIds) as $medicine) {
+        $medicineMap[(string)$medicine['id']] = medicineOutput($medicine);
+    }
+
+    $itemsByOrder = [];
+    foreach ($itemRows as $item) $itemsByOrder[(string)($item['order_id'] ?? '')][] = $item;
+    $paymentsByOrder = [];
+    foreach (selectRowsByIds('payments', 'id,order_id,payment_method,payment_status,created_at', 'order_id', $orderIds, 'order=created_at.desc,id.desc') as $payment) {
+        $orderId = (string)($payment['order_id'] ?? '');
+        if ($orderId !== '' && !isset($paymentsByOrder[$orderId])) $paymentsByOrder[$orderId] = $payment;
+    }
+    $trackingByOrder = [];
+    foreach (selectRowsByIds('order_tracking_events', 'id,order_id,status,location,estimated_delivery_at,notes,event_time', 'order_id', $orderIds, 'order=event_time.desc,id.desc') as $event) {
+        $trackingByOrder[(string)($event['order_id'] ?? '')][] = $event;
+    }
+
+    return array_map(static function (array $order) use ($itemsByOrder, $medicineMap, $paymentsByOrder, $trackingByOrder): array {
+        $orderId = (string)($order['id'] ?? '');
+        $items = array_map(static function (array $item) use ($medicineMap): array {
+            $medicine = $medicineMap[(string)($item['medicine_id'] ?? '')] ?? null;
+            $quantity = (int)($item['quantity'] ?? 0);
+            $unitPrice = money($item['unit_price'] ?? $item['price'] ?? ($medicine['price'] ?? 0));
+            return [
+                'id' => (string)($item['id'] ?? ''),
+                'medicineId' => (string)($item['medicine_id'] ?? ''),
+                'medicineName' => $medicine['name'] ?? (string)($item['medicine_name'] ?? 'Medicine'),
+                'quantity' => $quantity,
+                'unitPrice' => $unitPrice,
+                'subtotal' => money($item['subtotal'] ?? $quantity * $unitPrice),
+            ];
+        }, $itemsByOrder[$orderId] ?? []);
+        $payment = $paymentsByOrder[$orderId] ?? [];
+        $tracking = array_map(static fn(array $event): array => [
+            'id' => (string)($event['id'] ?? ''),
+            'status' => (string)($event['status'] ?? ''),
+            'location' => (string)($event['location'] ?? ''),
+            'estimatedDelivery' => $event['estimated_delivery_at'] ?? null,
+            'notes' => (string)($event['notes'] ?? ''),
+            'createdAt' => $event['event_time'] ?? null,
+        ], $trackingByOrder[$orderId] ?? []);
+        return orderOutput($order, $items, $payment ? [
+            'id' => (string)($payment['id'] ?? ''),
+            'method' => (string)($payment['payment_method'] ?? $payment['method'] ?? ''),
+            'status' => (string)($payment['payment_status'] ?? 'unpaid'),
+            'amount' => money($payment['amount'] ?? $order['total_amount'] ?? 0),
+        ] : [], $tracking);
+    }, $orders);
+}
+
 function imageUpload(?string $existing = null, string $folder = ''): ?string {
     if (!isset($_FILES['image'])) return $existing;
     $file = $_FILES['image'];
@@ -521,15 +588,22 @@ function runForecastEngine(array $payload): array {
     $configured = getenv('ONCOPHIL_PYTHON') ?: '';
     $venvPython = $backend . DIRECTORY_SEPARATOR . '.venv' . DIRECTORY_SEPARATOR . 'Scripts' . DIRECTORY_SEPARATOR . 'python.exe';
     $python = $configured !== '' ? $configured : (is_file($venvPython) ? $venvPython : 'python');
-    $process = proc_open([$python, $script], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes, $backend);
-    if (!is_resource($process)) throw new ApiException(503, 'Python forecasting could not be started. Contact the system administrator to check the server configuration.');
+    // Keep stderr out of the pipe that could fill while PHP waits for stdout.
+    $errorOutput = tmpfile();
+    if ($errorOutput === false) throw new ApiException(503, 'Python forecasting could not open its temporary error log.');
+    $process = proc_open([$python, $script], [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => $errorOutput], $pipes, $backend);
+    if (!is_resource($process)) {
+        fclose($errorOutput);
+        throw new ApiException(503, 'Python forecasting could not be started. Contact the system administrator to check the server configuration.');
+    }
     fwrite($pipes[0], json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
     fclose($pipes[0]);
     $output = stream_get_contents($pipes[1]);
     fclose($pipes[1]);
-    $stderr = stream_get_contents($pipes[2]);
-    fclose($pipes[2]);
     $exitCode = proc_close($process);
+    rewind($errorOutput);
+    $stderr = stream_get_contents($errorOutput, 8192);
+    fclose($errorOutput);
     $decoded = is_string($output) ? json_decode($output, true) : null;
     if ($exitCode !== 0 || !is_array($decoded)) {
         error_log('Forecast process failed: ' . trim((string)$stderr));
@@ -549,17 +623,43 @@ function selectAllRows(string $table, string $select, string $query = ''): array
     }
 }
 
+function isMissingForecastImportSchema(ApiException $error): bool {
+    $message = strtolower($error->getMessage());
+    return str_contains($message, 'forecast_imports')
+        && (str_contains($message, 'schema cache') || str_contains($message, 'does not exist'));
+}
+
+function isMissingForecastRetentionSchema(ApiException $error): bool {
+    $message = strtolower($error->getMessage());
+    $mentionsForecastSchema = str_contains($message, 'forecast_imports') || str_contains($message, 'forecast_import_archives');
+    return $mentionsForecastSchema
+        && (str_contains($message, 'schema cache') || str_contains($message, 'does not exist'));
+}
+
+function requireForecastRetentionMigration(): never {
+    fail(409, 'Forecast retention is unavailable until the Supabase forecast retention migration is applied. Ask the Supabase project owner to run Backend/supabase/migrations/20261209000100_forecast_import_retention.sql.');
+}
+
+/** Insert a report using the new retention date columns when they exist, with a legacy-schema fallback. */
+function insertForecastImportCompat(array $insert): array {
+    try {
+        return insertTable('forecast_imports', $insert, 'id,file_name,raw_row_count,valid_row_count,created_at,uploaded_by');
+    } catch (ApiException $error) {
+        if (!isMissingForecastImportSchema($error)) throw $error;
+        unset($insert['sales_start_date'], $insert['sales_end_date']);
+        return insertTable('forecast_imports', $insert, 'id,file_name,raw_row_count,valid_row_count,created_at,uploaded_by');
+    }
+}
+
 function completedSystemSales(): array {
     $orders = selectAllRows('orders', 'id,order_status,created_at', 'order_status=eq.delivered&order=created_at.asc');
     if (!$orders) return [];
     $byId = [];
     foreach ($orders as $order) $byId[(string)$order['id']] = $order;
     $deliveredOrders = array_values($byId);
-    $payments = [];
-    foreach (array_chunk(array_keys($byId), 100) as $orderIds) {
-        $ids = implode(',', array_map(static fn(string $id): string => rawurlencode($id), $orderIds));
-        array_push($payments, ...selectAllRows('payments', 'order_id,payment_status,created_at', 'order_id=in.(' . $ids . ')&order=created_at.desc'));
-    }
+    // Payment history is already ordered globally, so paginate it once
+    // instead of making one request for every 100 delivered orders.
+    $payments = selectAllRows('payments', 'order_id,payment_status,created_at,id', 'order=created_at.desc,id.desc');
     $byId = [];
     foreach (paidOrders($deliveredOrders, $payments) as $order) $byId[(string)$order['id']] = $order;
     if (!$byId) return [];
@@ -585,11 +685,9 @@ function paidSystemRevenue(): array {
     if (!$orders) return [];
     $byId = [];
     foreach ($orders as $order) $byId[(string)$order['id']] = $order;
-    $payments = [];
-    foreach (array_chunk(array_keys($byId), 100) as $orderIds) {
-        $ids = implode(',', array_map(static fn(string $id): string => rawurlencode($id), $orderIds));
-        array_push($payments, ...selectAllRows('payments', 'order_id,payment_status,paid_at', 'order_id=in.(' . $ids . ')&order=created_at.desc,id.desc'));
-    }
+    // Payment history is already ordered globally, so paginate it once
+    // instead of making one request for every 100 orders when building reports.
+    $payments = selectAllRows('payments', 'order_id,payment_status,paid_at,created_at,id', 'order=created_at.desc,id.desc');
     $sales = [];
     foreach (paidOrders(array_values($byId), $payments) as $order) {
         $date = paidOrderRevenueDate($order);
@@ -605,7 +703,209 @@ function paidSystemRevenue(): array {
 }
 
 function forecastRevenueImports(): array {
-    return selectAllRows('forecast_imports', 'id,file_name,review_status,source_columns,source_sha256,forecast_records,transaction_records', 'review_status=in.(approved,test_only)&order=created_at.asc,id.asc');
+    $columns = 'id,file_name,review_status,source_columns,source_sha256,forecast_records,transaction_records';
+    try {
+        return selectAllRows('forecast_imports', $columns, 'review_status=in.(approved,test_only)&archived_at=is.null&order=created_at.asc,id.asc');
+    } catch (ApiException $error) {
+        // Keep the API readable while a deployment is being migrated. The
+        // retention-aware query is used as soon as the migration is applied.
+        if (!isMissingForecastImportSchema($error)) throw $error;
+        return selectAllRows('forecast_imports', $columns, 'review_status=in.(approved,test_only)&order=created_at.asc,id.asc');
+    }
+}
+
+function forecastHorizon(mixed $value): int {
+    if (!(is_int($value) || (is_string($value) && preg_match('/^\d+$/', $value))) || !in_array((int)$value, [1, 3, 6, 12], true)) {
+        fail(400, 'Choose a forecast horizon of 1, 3, 6, or 12 months.');
+    }
+    return (int)$value;
+}
+
+/** Generate and persist one revenue run from the currently available sources. */
+function createRevenueForecastRun(array $admin, int $horizon, string $source = 'all'): array {
+    $workbookOnly = str_starts_with($source, 'workbook:');
+    $importId = in_array($source, ['all', 'system'], true) ? null
+        : requireUuid($workbookOnly ? substr($source, strlen('workbook:')) : $source, 'Historical import');
+    $imports = $source === 'system' ? [] : forecastRevenueImports();
+    if ($importId !== null) {
+        $selected = array_values(array_filter($imports, static fn(array $row): bool => $row['id'] === $importId && $row['review_status'] === 'approved'));
+        if (!$selected) fail(422, 'Choose an approved workbook for forecasting.');
+        $imports = [...$selected, ...array_filter($imports, static fn(array $row): bool => $row['review_status'] === 'test_only')];
+    }
+    try {
+        $consolidated = reconcileForecastRevenue($imports, $workbookOnly ? [] : paidSystemRevenue(), $workbookOnly);
+    } catch (DomainException $error) {
+        fail(422, $error->getMessage());
+    }
+    if ($importId !== null && !$consolidated['audit']['imports']) {
+        fail(422, 'This workbook matches a workbook marked Test only. Choose a different approved workbook.');
+    }
+    $result = runForecastEngine([
+        'action' => 'revenue_forecast',
+        'horizon' => $horizon,
+        'records' => $consolidated['monthlyRecords'],
+    ]);
+    $result['sourceAudit'] = $consolidated['audit'];
+    $result['sourceAudit']['workbookOnly'] = $workbookOnly;
+    $run = insertTable('forecast_runs', [
+        'generated_by' => $admin['id'],
+        'historical_start_date' => $result['historicalStartDate'],
+        'historical_end_date' => $result['historicalEndDate'],
+        'period_granularity' => 'monthly',
+        'forecast_horizon' => $horizon,
+        'model_type' => 'xgboost',
+        'prediction_target' => 'monthly_sales_revenue_php',
+        'evaluation_metadata' => $result,
+    ], 'id,created_at,model_type,prediction_target');
+    $databaseResults = array_map(static fn(array $row): array => [
+        'forecast_run_id' => $run['id'],
+        'forecast_period' => (string)($row['period'] ?? '') . '-01',
+        'predicted_quantity' => null,
+        'predicted_revenue' => (float)$row['forecastRevenue'],
+    ], $result['forecastMonthlyRevenue']);
+    if ($databaseResults) {
+        supabaseRequest('/rest/v1/forecast_results?select=*', 'POST', $databaseResults, ['Prefer: return=representation']);
+    }
+    $result['id'] = (string)$run['id'];
+    $result['createdAt'] = $run['created_at'] ?? null;
+    $result['modelType'] = (string)$run['model_type'];
+    return $result;
+}
+
+function forecastImportDate(mixed $value): ?string {
+    if (!is_string($value)) return null;
+    $value = trim($value);
+    if (preg_match('/^(\d{4}-\d{2})(?:-(\d{2}))?/', $value, $matches) !== 1) return null;
+    $candidate = $matches[1] . '-' . ($matches[2] ?? '01');
+    $date = DateTimeImmutable::createFromFormat('!Y-m-d', $candidate);
+    $errors = DateTimeImmutable::getLastErrors();
+    if (!$date || ($errors && ($errors['warning_count'] || $errors['error_count'])) || $date->format('Y-m-d') !== $candidate) return null;
+    return $candidate;
+}
+
+function forecastImportDateBounds(array $import): array {
+    $dates = [];
+    $collect = static function (mixed $rows) use (&$dates): void {
+        if (!is_array($rows)) return;
+        foreach ($rows as $row) {
+            if (!is_array($row)) continue;
+            foreach (['revenueDate', 'transactionDate', 'date', 'month', 'period'] as $key) {
+                $date = forecastImportDate($row[$key] ?? null);
+                if ($date !== null) $dates[] = $date;
+            }
+        }
+    };
+    $collect($import['forecast_records'] ?? []);
+    $collect($import['transaction_records'] ?? []);
+    $collect($import['monthly_revenue_records'] ?? []);
+    $start = forecastImportDate($import['sales_start_date'] ?? null);
+    $end = forecastImportDate($import['sales_end_date'] ?? null);
+    if ($start !== null) $dates[] = $start;
+    if ($end !== null) $dates[] = $end;
+    if (!$dates) return ['start' => null, 'end' => null];
+    sort($dates);
+    return ['start' => $dates[0], 'end' => $dates[count($dates) - 1]];
+}
+
+function forecastRetentionCutoff(int $years): string {
+    $today = new DateTimeImmutable('today', new DateTimeZone('Asia/Manila'));
+    return $today->modify("-{$years} years")->format('Y-m-d');
+}
+
+/** Archive complete old Excel imports and permanently purge imports older than 15 years. */
+function applyForecastImportRetention(array $admin, int $horizon): array {
+    $columns = 'id,uploaded_by,file_name,source_columns,source_records,forecast_records,transaction_records,monthly_revenue_records,source_sha256,review_status,reviewed_by,reviewed_at,raw_row_count,valid_row_count,invalid_row_count,duplicate_row_count,created_at,sales_start_date,sales_end_date';
+    try {
+        $imports = selectAllRows('forecast_imports', $columns, 'archived_at=is.null&order=created_at.asc,id.asc');
+    } catch (ApiException $error) {
+        if (isMissingForecastRetentionSchema($error)) requireForecastRetentionMigration();
+        throw $error;
+    }
+    $archiveCutoff = forecastRetentionCutoff(5);
+    $deleteCutoff = forecastRetentionCutoff(15);
+    $archived = 0;
+    $deleted = 0;
+    $skipped = 0;
+    foreach ($imports as $import) {
+        $bounds = forecastImportDateBounds($import);
+        if ($bounds['end'] === null) {
+            ++$skipped;
+            continue;
+        }
+        $id = requireUuid($import['id'], 'Historical import');
+        if ($bounds['end'] < $deleteCutoff) {
+            supabaseRequest('/rest/v1/forecast_imports?id=eq.' . rawurlencode($id), 'DELETE', null, ['Prefer: return=minimal']);
+            ++$deleted;
+            continue;
+        }
+        if ($bounds['end'] < $archiveCutoff) {
+            try {
+                insertTable('forecast_import_archives', [
+                    'original_import_id' => $id,
+                    'uploaded_by' => $import['uploaded_by'],
+                    'file_name' => $import['file_name'],
+                    'source_columns' => $import['source_columns'] ?? [],
+                    'source_records' => $import['source_records'] ?? [],
+                    'forecast_records' => $import['forecast_records'] ?? [],
+                    'transaction_records' => $import['transaction_records'] ?? [],
+                    'monthly_revenue_records' => $import['monthly_revenue_records'] ?? [],
+                    'source_sha256' => $import['source_sha256'] ?? null,
+                    'review_status' => $import['review_status'] ?? 'pending',
+                    'reviewed_by' => $import['reviewed_by'] ?? null,
+                    'reviewed_at' => $import['reviewed_at'] ?? null,
+                    'raw_row_count' => (int)($import['raw_row_count'] ?? 0),
+                    'valid_row_count' => (int)($import['valid_row_count'] ?? 0),
+                    'invalid_row_count' => (int)($import['invalid_row_count'] ?? 0),
+                    'duplicate_row_count' => (int)($import['duplicate_row_count'] ?? 0),
+                    'created_at' => $import['created_at'] ?? gmdate('c'),
+                    'sales_start_date' => $bounds['start'],
+                    'sales_end_date' => $bounds['end'],
+                    'archived_at' => gmdate('c'),
+                ], 'id');
+            } catch (ApiException $error) {
+                if (isMissingForecastRetentionSchema($error)) requireForecastRetentionMigration();
+                if (!preg_match('/duplicate key|23505/i', $error->getMessage())) throw $error;
+            }
+            supabaseRequest('/rest/v1/forecast_imports?id=eq.' . rawurlencode($id), 'DELETE', null, ['Prefer: return=minimal']);
+            ++$archived;
+            continue;
+        }
+        ++$skipped;
+    }
+
+    $purgedArchiveCount = 0;
+    try {
+        $archives = selectAllRows('forecast_import_archives', 'id,sales_end_date', 'order=sales_end_date.asc,id.asc');
+    } catch (ApiException $error) {
+        if (isMissingForecastRetentionSchema($error)) requireForecastRetentionMigration();
+        throw $error;
+    }
+    foreach ($archives as $archive) {
+        $end = forecastImportDate($archive['sales_end_date'] ?? null);
+        if ($end === null || $end >= $deleteCutoff) continue;
+        supabaseRequest('/rest/v1/forecast_import_archives?id=eq.' . rawurlencode((string)$archive['id']), 'DELETE', null, ['Prefer: return=minimal']);
+        ++$purgedArchiveCount;
+    }
+
+    $reforecast = null;
+    $reforecastError = null;
+    if ($archived + $deleted > 0) {
+        try {
+            $reforecast = createRevenueForecastRun($admin, $horizon, 'all');
+        } catch (Throwable $error) {
+            $reforecastError = $error->getMessage();
+        }
+    }
+    return [
+        'archiveCutoff' => $archiveCutoff,
+        'deleteCutoff' => $deleteCutoff,
+        'archivedCount' => $archived,
+        'deletedCount' => $deleted,
+        'purgedArchiveCount' => $purgedArchiveCount,
+        'skippedCount' => $skipped,
+        'reforecast' => $reforecast,
+        'reforecastError' => $reforecastError,
+    ];
 }
 
 function createClientAccount(array $input): array {
@@ -829,7 +1129,7 @@ function route(string $method, string $path): void {
     if ($path === '/orders' && $method === 'GET') {
         $query = in_array($user['role'], ['admin', 'manager'], true) ? 'order=created_at.desc' : 'client_id=eq.' . rawurlencode($user['id']) . '&order=created_at.desc';
         $orders = selectTable('orders', '*', $query);
-        respond(array_map('loadOrderDetails', $orders));
+        respond(loadOrdersWithDetails($orders));
     }
     if ($path === '/orders' && $method === 'POST') {
         if (!in_array($user['role'], ['client', 'partnership_account'], true)) fail(403, 'Only Partnership Accounts can place orders.');
@@ -941,13 +1241,15 @@ function route(string $method, string $path): void {
                     'forecast_records' => $forecastRecords,
                     'monthly_revenue_records' => $preview['monthlyRevenue'] ?? [],
                     'source_sha256' => $sourceHash,
+                    'sales_start_date' => $preview['historicalStartDate'] ?? null,
+                    'sales_end_date' => $preview['historicalEndDate'] ?? null,
                     'raw_row_count' => (int)($preview['rawRowCount'] ?? 0),
                     'valid_row_count' => (int)$preview['validRows'],
                     'invalid_row_count' => (int)$preview['invalidRows'],
                     'duplicate_row_count' => (int)($preview['duplicateRows'] ?? 0),
                 ];
                 try {
-                    $savedImport = insertTable('forecast_imports', $insert, 'id,file_name,raw_row_count,valid_row_count,created_at,uploaded_by');
+                    $savedImport = insertForecastImportCompat($insert);
                     $importId = (string)$savedImport['id'];
                 } catch (ApiException $error) {
                     // The unique source hash is the final guard against two
@@ -967,54 +1269,16 @@ function route(string $method, string $path): void {
     }
     if ($path === '/admin/forecasts/run' && $method === 'POST') {
         $admin = requireManagerOrAdmin();
+        $started = hrtime(true);
+        error_log('Revenue forecast request started.');
         $input = jsonBody();
-        $rawHorizon = $input['horizon'] ?? 3;
-        if (!(is_int($rawHorizon) || (is_string($rawHorizon) && preg_match('/^\\d+$/', $rawHorizon))) || !in_array((int)$rawHorizon, [1, 3, 6, 12], true)) fail(400, 'Choose a forecast horizon of 1, 3, 6, or 12 months.');
-        $horizon = (int)$rawHorizon;
+        $horizon = forecastHorizon($input['horizon'] ?? 1);
         $source = $input['source'] ?? 'all';
-        $importId = in_array($source, ['all', 'system'], true) ? null : requireUuid($source, 'Historical import');
-        $imports = $source === 'system' ? [] : forecastRevenueImports();
-        if ($importId !== null) {
-            $selected = array_values(array_filter($imports, static fn(array $row): bool => $row['id'] === $importId && $row['review_status'] === 'approved'));
-            if (!$selected) fail(422, 'Choose an approved workbook for forecasting.');
-            $imports = [...$selected, ...array_filter($imports, static fn(array $row): bool => $row['review_status'] === 'test_only')];
-        }
-        try {
-            $consolidated = reconcileForecastRevenue($imports, paidSystemRevenue());
-        } catch (DomainException $error) {
-            fail(422, $error->getMessage());
-        }
-        if ($importId !== null && !$consolidated['audit']['imports']) {
-            fail(422, 'This workbook matches a workbook marked Test only. Choose a different approved workbook.');
-        }
-        $result = runForecastEngine([
-            'action' => 'revenue_forecast',
-            'horizon' => $horizon,
-            'records' => $consolidated['monthlyRecords'],
-        ]);
-        $result['sourceAudit'] = $consolidated['audit'];
-        $run = insertTable('forecast_runs', [
-            'generated_by' => $admin['id'],
-            'historical_start_date' => $result['historicalStartDate'],
-            'historical_end_date' => $result['historicalEndDate'],
-            'period_granularity' => 'monthly',
-            'forecast_horizon' => $horizon,
-            'model_type' => 'xgboost',
-            'prediction_target' => 'monthly_sales_revenue_php',
-            'evaluation_metadata' => $result,
-        ], 'id,created_at,model_type,prediction_target');
-        $databaseResults = array_map(static fn(array $row): array => [
-            'forecast_run_id' => $run['id'],
-            'forecast_period' => (string)($row['period'] ?? '') . '-01',
-            'predicted_quantity' => null,
-            'predicted_revenue' => (float)$row['forecastRevenue'],
-        ], $result['forecastMonthlyRevenue']);
-        if ($databaseResults) {
-            supabaseRequest('/rest/v1/forecast_results?select=*', 'POST', $databaseResults, ['Prefer: return=representation']);
-        }
-        $result['id'] = (string)$run['id'];
-        $result['createdAt'] = $run['created_at'] ?? null;
-        $result['modelType'] = (string)$run['model_type'];
+        if (!is_string($source)) fail(400, 'Forecast source must be a workbook, all, or system.');
+        error_log(sprintf('Revenue forecast input reconciled in %.2f seconds. Starting Python.', (hrtime(true) - $started) / 1e9));
+        $result = createRevenueForecastRun($admin, $horizon, $source);
+        error_log(sprintf('Revenue forecast Python returned after %.2f seconds. Saving results.', (hrtime(true) - $started) / 1e9));
+        error_log(sprintf('Revenue forecast saved after %.2f seconds.', (hrtime(true) - $started) / 1e9));
         respond($result, 201);
     }
     if ($path === '/admin/forecasts' && $method === 'GET') {
@@ -1131,6 +1395,39 @@ function route(string $method, string $path): void {
             ];
         }
         respond(['runs' => $output]);
+    }
+    if (preg_match('#^/admin/forecasts/imports/([^/]+)$#', $path, $matches) && $method === 'DELETE') {
+        $admin = requireManagerOrAdmin();
+        $id = requireUuid($matches[1], 'Historical import');
+        $input = jsonBody();
+        $horizon = forecastHorizon($input['horizon'] ?? 1);
+        $existing = oneTable('forecast_imports', 'id=eq.' . rawurlencode($id));
+        if (!$existing) fail(404, 'Historical sales report not found. It may already have been deleted or archived.');
+        $deleted = supabaseRequest('/rest/v1/forecast_imports?id=eq.' . rawurlencode($id) . '&select=id', 'DELETE', null, ['Prefer: return=representation']);
+        if (!is_array($deleted) || !$deleted) fail(404, 'Historical sales report was not deleted.');
+        $response = [
+            'id' => $id,
+            'deleted' => true,
+            'reforecast' => null,
+            'reforecastError' => null,
+            'message' => 'The sales report was deleted. Available approved reports and paid system sales were used for the reforecast.',
+        ];
+        try {
+            $response['reforecast'] = createRevenueForecastRun($admin, $horizon, 'all');
+        } catch (Throwable $error) {
+            // Deletion is already complete. Return a clear warning so the UI
+            // can leave the user with the last saved run instead of masking
+            // the successful delete as a failed request.
+            $response['reforecastError'] = $error->getMessage();
+            $response['message'] = 'The sales report was deleted, but a new forecast could not be generated from the remaining sales data.';
+        }
+        respond($response);
+    }
+    if ($path === '/admin/forecasts/retention' && $method === 'POST') {
+        $admin = requireManagerOrAdmin();
+        $input = jsonBody();
+        $horizon = forecastHorizon($input['horizon'] ?? 1);
+        respond(applyForecastImportRetention($admin, $horizon));
     }
     if (preg_match('#^/admin/forecasts/imports/([^/]+)$#', $path, $matches) && $method === 'PATCH') {
         $reviewer = requireManagerOrAdmin();

@@ -109,4 +109,8 @@ checkSame(0, salesReport('daily', $april, $summaryEntries, true)['totalSales']);
 checkSame(25, salesReport('monthly', $april, $summaryEntries, true)['monthOnlySales']);
 checkSame(25, salesReport('yearly', $april, $summaryEntries, true)['totalSales']);
 
-echo "Forecast sales reconciliation, payment rules, and reports passed 31 checks.\n";
+$workbookOnly = reconcileForecastRevenue([$second], [], true);
+checkSame([['date' => '2025-04-01', 'salesAmount' => 180.0]], $workbookOnly['monthlyRecords']);
+checkSame(0, $workbookOnly['audit']['systemRowsIncluded']);
+
+echo "Forecast sales reconciliation, payment rules, and reports passed 33 checks.\n";

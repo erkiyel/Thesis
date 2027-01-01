@@ -76,6 +76,28 @@ test('one-step evaluations are parsed separately from fixed-origin comparisons',
   assert.equal(run.oneStepEvaluation?.models[0].evaluationPredictions?.[0].originPeriod, '2026-04');
 });
 
+test('horizon comparisons preserve all supported forecast lengths and metrics', () => {
+  const run = normalizeRevenueRun({
+    id: 'horizon-run',
+    horizonComparisons: [1, 3, 6, 12].map((horizon) => ({
+      horizon,
+      selected: horizon === 3,
+      forecastMonthlyRevenue: [{ period: '2026-08', forecastRevenue: 100 }],
+      totalForecastRevenue: horizon * 100,
+      averageMonthlyForecastRevenue: 100,
+      evaluationHorizon: horizon,
+      evaluationAvailable: true,
+      evaluationPeriodStart: '2026-01',
+      evaluationPeriodEnd: '2026-07',
+      metrics: { mae: 10, mape: 5, rmse: 12, testObservations: horizon, mapeSamples: horizon, zeroActualObservations: 0 },
+    })),
+  }, 0);
+
+  assert.deepEqual(run.horizonComparisons?.map((item) => item.horizon), [1, 3, 6, 12]);
+  assert.equal(run.horizonComparisons?.find((item) => item.selected)?.horizon, 3);
+  assert.equal(run.horizonComparisons?.[3].metrics.testObservations, 12);
+});
+
 test('incomplete monthly data is rejected instead of inventing zero revenue', () => {
   assert.throws(
     () => normalizeRevenueRun({ id: 'bad-month', actualMonthlyRevenue: [{ period: '2026-05' }] }, 0),

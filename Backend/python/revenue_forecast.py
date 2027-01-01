@@ -16,7 +16,11 @@ import numpy as np
 import openpyxl
 
 MAX_ROWS = 50_000
-MIN_MONTHS = 4
+# Three distinct, consecutive revenue months are the minimum context exposed
+# by the product.  The first two supervised rows use the available history and
+# repeat the oldest available lag when a third lag does not exist yet.  This
+# keeps the minimum usable without inventing zero-sales months.
+MIN_MONTHS = 3
 HORIZONS = {1, 3, 6, 12}
 SEED = 42
 ALIASES = {
@@ -193,8 +197,8 @@ def preview_excel(excel_base64: str) -> dict:
         "sourceHeaders": source_headers,
         "sourceRecords": source_rows,
         "errorsTruncated": invalid_rows > len(errors),
-        "historicalStartDate": min(record["date"] for record in records),
-        "historicalEndDate": max(record["date"] for record in records),
+        "historicalStartDate": min((record["date"] for record in records), default=None),
+        "historicalEndDate": max((record["date"] for record in records), default=None),
         "observedMonths": len(months),
         "missingMonths": missing_months,
         "preview": records[:10],
@@ -224,12 +228,48 @@ def aggregate_monthly(records: list[dict]) -> tuple[list[str], list[float]]:
 
 
 def feature_row(index: int, values: list[float], calendar_ordinal: int, time_index: int | None = None) -> list[float]:
+    if index < 1 or not values or index > len(values):
+        raise ValueError("A feature row needs at least one observed value and a valid target index.")
     month = calendar_ordinal % 12
+    # Early training rows have fewer than three historical lags.  Reusing the
+    # oldest observed value is a conservative padding rule; it does not create
+    # a zero-sales observation and lets a three-month history produce a small,
+    # explicitly data-limited XGBoost fit.
+    lag_values = [float(values[max(0, index - offset)]) for offset in (1, 2, 3)]
     return [
         float(index if time_index is None else time_index), math.sin(2 * math.pi * month / 12), math.cos(2 * math.pi * month / 12),
-        float(values[index - 1]), float(values[index - 2]), float(values[index - 3]),
-        float(sum(values[index - 3:index]) / 3),
+        *lag_values,
+        float(sum(lag_values) / len(lag_values)),
     ]
+
+
+def observed_lagged_training_examples(months: list[str], totals: dict[str, float]) -> tuple[np.ndarray, np.ndarray, list[dict]]:
+    """Create lag rows from observed months without inventing missing months.
+
+    This is used only by the sparse-history fallback.  A lag means the prior
+    observed revenue value, even when the calendar has a gap; the actual
+    calendar ordinal is still retained for the time and seasonal features.
+    """
+    values = [totals[month] for month in months]
+    if not values:
+        return np.empty((0, 7)), np.empty((0,)), []
+    global_start = month_number(months[0])
+    x_rows: list[list[float]] = []
+    y_rows: list[float] = []
+    examples: list[dict] = []
+    for target_index in range(1, len(months)):
+        target_month = months[target_index]
+        ordinal = month_number(target_month)
+        features = feature_row(target_index, values, ordinal, ordinal - global_start)
+        x_rows.append(features)
+        y_rows.append(values[target_index])
+        examples.append({
+            "targetPeriod": target_month,
+            "inputPeriods": months[max(0, target_index - 3):target_index],
+            "features": {name: float(value) for name, value in zip(FEATURE_NAMES, features)},
+            "targetRevenue": round(values[target_index], 2),
+        })
+    return np.asarray(x_rows, dtype=float).reshape((-1, 7)), np.asarray(y_rows, dtype=float), examples
 
 
 def make_model(name: str):
@@ -240,8 +280,8 @@ def make_model(name: str):
             raise RuntimeError("XGBoost is not installed in the PHP forecast Python environment. Install Backend/python/requirements.txt.") from exc
         return XGBRegressor(
             # A small, regularized tree ensemble is intentional: at the
-            # four-month minimum the lag features produce only one training
-            # sample. No rows are duplicated to make the estimator appear
+            # three-month minimum the model has only two padded training
+            # rows. No rows are duplicated to make the estimator appear
             # better supported.
             **XGBOOST_CONFIG, verbosity=0,
         )
@@ -308,7 +348,7 @@ def fit_predictor(name: str, x: np.ndarray, y: np.ndarray):
     if name in {"naive", "moving_average_3"}:
         return None
     if len(y) < 1:
-        raise ValueError("At least one valid three-month-lag training row is required for forecasting.")
+        raise ValueError("At least one valid lagged training row is required for forecasting.")
     if name == "linear_regression":
         design = np.column_stack([np.ones(len(x)), x])
         coefficients, *_ = np.linalg.lstsq(design, y, rcond=None)
@@ -391,6 +431,7 @@ def predict_recursive(
     training_x: np.ndarray | None = None,
     training_y: np.ndarray | None = None,
     global_start_ordinal: int | None = None,
+    observed_ordinals: list[int] | None = None,
     fit_details: list[dict] | None = None,
     training_examples: list[dict] | None = None,
     detailed_diagnostics: bool = False,
@@ -398,28 +439,41 @@ def predict_recursive(
     values = list(observed)
     if len(values) < MIN_MONTHS:
         raise ValueError(f"At least {MIN_MONTHS} consecutive monthly revenues are required for training.")
+    sequence_ordinals = list(observed_ordinals) if observed_ordinals is not None else None
+    if sequence_ordinals is not None and len(sequence_ordinals) != len(values):
+        raise ValueError("Observed calendar ordinals must match the observed revenue values.")
     if training_x is None or training_y is None:
-        training_x = np.asarray([feature_row(index, values, start_ordinal + index) for index in range(3, len(values))], dtype=float)
-        training_y = np.asarray(values[3:], dtype=float)
+        if sequence_ordinals is None:
+            training_x = np.asarray([feature_row(index, values, start_ordinal + index) for index in range(1, len(values))], dtype=float)
+        else:
+            sequence_start = sequence_ordinals[0]
+            training_x = np.asarray([
+                feature_row(index, values, sequence_ordinals[index], sequence_ordinals[index] - sequence_start)
+                for index in range(1, len(values))
+            ], dtype=float)
+        training_y = np.asarray(values[1:], dtype=float)
     fitted = fit_predictor(name, training_x, training_y)
     if fit_details is not None and name in {"xgboost", "random_forest", "linear_regression"}:
-        fit_details.append(fitted_model_details(name, fitted, month_label(start_ordinal + len(values)), len(training_y), training_examples, detailed_diagnostics))
-    base_ordinal = start_ordinal if global_start_ordinal is None else global_start_ordinal
+        next_ordinal = sequence_ordinals[-1] + 1 if sequence_ordinals is not None else start_ordinal + len(values)
+        fit_details.append(fitted_model_details(name, fitted, month_label(next_ordinal), len(training_y), training_examples, detailed_diagnostics))
+    base_ordinal = (sequence_ordinals[0] if sequence_ordinals is not None else start_ordinal) if global_start_ordinal is None else global_start_ordinal
     for target_index in range(len(values), len(values) + horizon):
+        target_ordinal = sequence_ordinals[-1] + 1 if sequence_ordinals is not None else start_ordinal + target_index
         if name == "naive":
             prediction = values[-1]
         elif name == "moving_average_3":
             prediction = sum(values[-3:]) / 3
         else:
-            target_ordinal = start_ordinal + target_index
             next_x = np.asarray([feature_row(target_index, values, target_ordinal, target_ordinal - base_ordinal)], dtype=float)
             prediction = predict_fitted(name, fitted, next_x)
         values.append(max(0.0, prediction))
+        if sequence_ordinals is not None:
+            sequence_ordinals.append(target_ordinal)
     return [round(value, 2) for value in values[-horizon:]]
 
 
 def lagged_training_examples(months: list[str], totals: dict[str, float], before_period: str) -> tuple[np.ndarray, np.ndarray, list[dict]]:
-    """Create real lag rows from observed contiguous segments before a test period."""
+    """Create lag rows from observed contiguous segments before a test period."""
     x_rows: list[list[float]] = []
     y_rows: list[float] = []
     examples: list[dict] = []
@@ -433,7 +487,7 @@ def lagged_training_examples(months: list[str], totals: dict[str, float], before
     for segment in segments:
         values = [totals[month] for month in segment]
         start = month_number(segment[0])
-        for target_index in range(3, len(segment)):
+        for target_index in range(1, len(segment)):
             target_month = segment[target_index]
             if target_month >= before_period:
                 continue
@@ -474,10 +528,10 @@ def one_step_evaluation(months: list[str], totals: dict[str, float], detailed_di
     segments = observed_segments(months, totals)
     global_start = month_number(months[0])
     for segment_months, segment_values in segments:
-        if len(segment_values) < 5:
+        if len(segment_values) <= MIN_MONTHS:
             continue
         segment_start = month_number(segment_months[0])
-        for target_index in range(4, len(segment_values)):
+        for target_index in range(MIN_MONTHS, len(segment_values)):
             period = segment_months[target_index]
             actual = segment_values[target_index]
             context = segment_values[:target_index]
@@ -560,6 +614,44 @@ def regression_metrics(actual: list[float], predicted: list[float]) -> dict:
     }
 
 
+def fixed_origin_xgboost_evaluation(
+    months: list[str], totals: dict[str, float], training_months: list[str], values: list[float],
+    training_start_ordinal: int, evaluation_horizon: int, sparse_history_fallback: bool,
+) -> dict:
+    """Evaluate XGBoost at one fixed-origin horizon for the horizon comparison table."""
+    if sparse_history_fallback:
+        return {
+            "metrics": regression_metrics([], []),
+            "evaluationPeriodStart": None,
+            "evaluationPeriodEnd": None,
+            "evaluationAvailable": False,
+        }
+
+    origins = list(range(MIN_MONTHS - 1, len(values) - evaluation_horizon, evaluation_horizon))
+    actual_all: list[float] = []
+    predicted_all: list[float] = []
+    periods: list[str] = []
+    global_start = month_number(months[0])
+    for origin in origins:
+        observed = values[:origin + 1]
+        fold_actual = values[origin + 1:origin + 1 + evaluation_horizon]
+        fold_periods = training_months[origin + 1:origin + 1 + evaluation_horizon]
+        x, y, _ = lagged_training_examples(months, totals, fold_periods[0])
+        predicted = predict_recursive(
+            "xgboost", observed, evaluation_horizon, training_start_ordinal,
+            training_x=x, training_y=y, global_start_ordinal=global_start,
+        )
+        actual_all.extend(fold_actual)
+        predicted_all.extend(predicted)
+        periods.extend(fold_periods)
+    return {
+        "metrics": regression_metrics(actual_all, predicted_all),
+        "evaluationPeriodStart": periods[0] if periods else None,
+        "evaluationPeriodEnd": periods[-1] if periods else None,
+        "evaluationAvailable": bool(origins),
+    }
+
+
 def forecast(
     records: list[dict], horizon: int, system_records: list[dict] | None = None, *,
     evaluation_horizon: int | None = None, detailed_diagnostics: bool = False,
@@ -580,23 +672,31 @@ def forecast(
     months = sorted(combined)
     if not months:
         raise ValueError("No valid dated revenue records were provided.")
-    # Missing months remain unknown and separate lag segments. The final future
-    # forecast still requires a sufficiently long contiguous tail.
+    # Missing months remain unknown and separate lag segments whenever a
+    # contiguous history is available. If the latest contiguous tail is too
+    # short but there are still enough observed months overall, use the sparse
+    # history fallback below rather than inventing zero-sales observations.
     tail_start = len(months) - 1
     while tail_start > 0 and month_number(months[tail_start]) - month_number(months[tail_start - 1]) == 1:
         tail_start -= 1
     training_months = months[tail_start:]
     values = [combined[month] for month in training_months]
     training_start_ordinal = month_number(training_months[0])
+    sparse_history_fallback = False
     if len(values) < MIN_MONTHS:
         latest = month_number(months[-1])
         required_months = [month_label(ordinal) for ordinal in range(latest - MIN_MONTHS + 1, latest + 1)]
         missing = [month for month in required_months if month not in combined]
-        raise ValueError(
-            f"The selected sales sources provide {len(training_months)} consecutive revenue "
-            f"month(s) ending in {months[-1]}. Forecasting requires {MIN_MONTHS}. "
-            f"Add or approve verified sales records for the missing months: {', '.join(missing)}."
-        )
+        if len(months) < MIN_MONTHS:
+            raise ValueError(
+                f"The selected sales sources provide only {len(months)} observed revenue month(s). "
+                f"Forecasting requires at least {MIN_MONTHS} observed months. "
+                f"Add or approve verified sales records for the missing months: {', '.join(missing)}."
+            )
+        training_months = months
+        values = [combined[month] for month in training_months]
+        training_start_ordinal = month_number(training_months[0])
+        sparse_history_fallback = True
 
     totals = dict(combined)
     one_step = one_step_evaluation(months, totals, detailed_diagnostics)
@@ -604,7 +704,7 @@ def forecast(
     # Fixed-origin evaluation is separate from one-step expanding evaluation.
     # Each fold trains once on valid lag rows available at that origin, then
     # predicts the entire requested block without refitting on its own outputs.
-    origins = list(range(MIN_MONTHS - 1, len(values) - evaluation_horizon, evaluation_horizon))
+    origins = [] if sparse_history_fallback else list(range(MIN_MONTHS - 1, len(values) - evaluation_horizon, evaluation_horizon))
     comparisons = []
     for model_name in MODEL_NAMES:
         actual_all: list[float] = []
@@ -660,17 +760,69 @@ def forecast(
             },
         })
 
-    future_x, future_y = lagged_training_data(months, totals, "9999-12")
-    predicted_future = predict_recursive(
-        "xgboost", values, horizon, training_start_ordinal,
+    if sparse_history_fallback:
+        future_x, future_y, _ = observed_lagged_training_examples(months, totals)
+        observed_ordinals = [month_number(month) for month in months]
+    else:
+        future_x, future_y = lagged_training_data(months, totals, "9999-12")
+        observed_ordinals = None
+    predicted_future_all = predict_recursive(
+        "xgboost", values, max(HORIZONS), training_start_ordinal,
         training_x=future_x, training_y=future_y, global_start_ordinal=month_number(months[0]),
+        observed_ordinals=observed_ordinals,
     )
+    predicted_future = predicted_future_all[:horizon]
     latest_ordinal = month_number(training_months[-1])
     actual_chart = [{"period": month, "actualRevenue": combined[month]} for month in months]
     forecast_chart = [{"period": month_label(latest_ordinal + offset), "forecastRevenue": amount} for offset, amount in enumerate(predicted_future, 1)]
     xgb_comparison = next(item for item in comparisons if item["modelType"] == "xgboost")
+    horizon_comparisons = []
+    for comparison_horizon in sorted(HORIZONS):
+        horizon_forecast = predicted_future_all[:comparison_horizon]
+        if comparison_horizon == evaluation_horizon:
+            horizon_evaluation = {
+                "metrics": xgb_comparison["metrics"],
+                "evaluationPeriodStart": xgb_comparison["evaluationPeriodStart"],
+                "evaluationPeriodEnd": xgb_comparison["evaluationPeriodEnd"],
+                "evaluationAvailable": bool(xgb_comparison["metrics"]["testObservations"]),
+            }
+        else:
+            horizon_evaluation = fixed_origin_xgboost_evaluation(
+                months, totals, training_months, values, training_start_ordinal,
+                comparison_horizon, sparse_history_fallback,
+            )
+        total_forecast = round(float(sum(horizon_forecast)), 2)
+        horizon_comparisons.append({
+            "horizon": comparison_horizon,
+            "selected": comparison_horizon == horizon,
+            "forecastMonthlyRevenue": [
+                {"period": month_label(latest_ordinal + offset), "forecastRevenue": amount}
+                for offset, amount in enumerate(horizon_forecast, 1)
+            ],
+            "totalForecastRevenue": total_forecast,
+            "averageMonthlyForecastRevenue": round(total_forecast / comparison_horizon, 2),
+            "evaluationHorizon": comparison_horizon,
+            "evaluationAvailable": horizon_evaluation["evaluationAvailable"],
+            "evaluationPeriodStart": horizon_evaluation["evaluationPeriodStart"],
+            "evaluationPeriodEnd": horizon_evaluation["evaluationPeriodEnd"],
+            "metrics": horizon_evaluation["metrics"],
+        })
     complete_span = list(range(month_number(months[0]), month_number(months[-1]) + 1))
     missing = [month_label(period) for period in complete_span if month_label(period) not in combined]
+    warning_parts: list[str] = []
+    if sparse_history_fallback:
+        warning_parts.append(
+            f"Sparse-history fallback: the forecast uses {len(values)} observed monthly revenue values across calendar gaps. "
+            "Missing months were not filled with zero; lag features use previous observed revenue values."
+        )
+    elif len(values) < 12:
+        warning_parts.append(
+            f"Limited history: the forecasting context contains {len(values)} consecutive monthly observations; "
+            f"the model trains on {len(future_y)} valid lagged row(s) across observed contiguous periods."
+        )
+    if not origins:
+        warning_parts.append("No separate chronological test is available for this horizon, so MAE, MAPE, and RMSE are not reported.")
+    data_limitation_warning = " ".join(warning_parts) or None
     return {
         "predictionTarget": "monthly_sales_revenue_php",
         "modelType": "xgboost",
@@ -686,6 +838,7 @@ def forecast(
         "forecastHorizon": horizon,
         "evaluationHorizon": evaluation_horizon,
         "minimumRequiredMonths": MIN_MONTHS,
+        "sparseHistoryFallback": sparse_history_fallback,
         "trainingObservationCount": len(future_y),
         "testObservationCount": xgb_comparison["metrics"]["testObservations"],
         "evaluationMethod": "fixed_origin_recursive_horizon",
@@ -696,16 +849,12 @@ def forecast(
         "evaluationPeriodEnd": xgb_comparison["evaluationPeriodEnd"],
         "metrics": xgb_comparison["metrics"],
         "modelComparisons": comparisons,
+        "horizonComparisons": horizon_comparisons,
         "actualMonthlyRevenue": actual_chart,
         "forecastMonthlyRevenue": forecast_chart,
-        "dataLimitationWarning": (
-            f"Limited history: the forecasting context contains {len(values)} consecutive monthly observations; "
-            f"the model trains on {len(future_y)} valid lagged row(s) across observed contiguous periods. "
-            "Forecast reliability may be reduced."
-            + (" No separate chronological test is available for this horizon, so MAE, MAPE, and RMSE are not reported." if not origins else "")
-        ) if len(values) < 12 or not origins else None,
+        "dataLimitationWarning": data_limitation_warning,
         "missingMonths": missing,
         "overlapMonthsUsingImportedOnly": sorted(overlaps),
         "overlapSystemMonthsExcluded": len(overlaps),
-        "forecastVersion": "revenue_xgboost_temporal_eval_v2",
+        "forecastVersion": "revenue_xgboost_temporal_eval_v4",
     }

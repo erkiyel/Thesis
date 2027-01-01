@@ -34,7 +34,7 @@ function paidOrderRevenueDate(array $order, ?DateTimeImmutable $start = null, ?D
  * Reconcile sales and return one revenue total per observed month.
  * An explicit system order ID links an import to the paid order total.
  */
-function reconcileForecastRevenue(array $imports, array $system): array {
+function reconcileForecastRevenue(array $imports, array $system, bool $workbookOnly = false): array {
     $monthlyCents = [];
     $entries = [];
     $audit = ['imports' => [], 'systemRowsIncluded' => count($system), 'duplicatesExcluded' => 0, 'linkedImportRowsExcluded' => 0];
@@ -89,7 +89,7 @@ function reconcileForecastRevenue(array $imports, array $system): array {
             $orderId = strtolower(trim((string)($row['systemOrderId'] ?? '')));
             $reference = strtolower(trim((string)($row['invoiceReference'] ?? $row['siNumber'] ?? '')));
             if ($orderId === '' && isset($orders[$reference])) $orderId = $reference;
-            if ($orderId !== '') {
+            if (!$workbookOnly && $orderId !== '') {
                 if (!isset($orders[$orderId])) throw new DomainException("A workbook references an ineligible system order in {$month}.");
                 // Linked workbooks can contain one order total or several order lines.
                 $linked[$orderId] = ($linked[$orderId] ?? 0) + (int)round($amount * 100);
