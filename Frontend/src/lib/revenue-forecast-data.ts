@@ -7,6 +7,19 @@ export type RevenueMetrics = {
   zeroActualObservations: number;
 };
 
+export type RevenueHorizonComparison = {
+  horizon: number;
+  selected: boolean;
+  forecastMonthlyRevenue: Array<{ period: string; forecastRevenue: number }>;
+  totalForecastRevenue: number;
+  averageMonthlyForecastRevenue: number;
+  evaluationHorizon: number;
+  evaluationAvailable: boolean;
+  evaluationPeriodStart: string | null;
+  evaluationPeriodEnd: string | null;
+  metrics: RevenueMetrics;
+};
+
 export type RevenueEvaluationPrediction = {
   originPeriod?: string;
   horizon?: number;
@@ -60,13 +73,14 @@ export type RevenueRun = {
   dataLimitationWarning?: string | null;
   historicalEvaluationRecomputed?: boolean;
   modelComparisons: RevenueComparison[];
+  horizonComparisons?: RevenueHorizonComparison[];
   actualMonthlyRevenue: Array<{ period: string; actualRevenue: number }>;
   forecastMonthlyRevenue: Array<{ period: string; forecastRevenue: number }>;
   missingMonths: string[];
   overlapMonthsUsingImportedOnly?: string[];
   overlapSystemMonthsExcluded?: number;
   forecastVersion: string;
-  sourceAudit?: { approvedWorkbooks: number; systemRowsIncluded: number; duplicatesExcluded: number; linkedImportRowsExcluded: number; workbookCopiesExcluded: number };
+  sourceAudit?: { approvedWorkbooks: number; systemRowsIncluded: number; duplicatesExcluded: number; linkedImportRowsExcluded: number; workbookCopiesExcluded: number; workbookOnly: boolean };
 };
 
 export type ImportReviewStatus = 'pending' | 'approved' | 'test_only';
@@ -178,6 +192,22 @@ function normalizeMonthlyForecast(value: unknown, path: string) {
   return { period: value.period, forecastRevenue: value.forecastRevenue };
 }
 
+function normalizeHorizonComparison(value: unknown, path: string): RevenueHorizonComparison {
+  if (!isRecord(value)) throw new Error(`${path} must be an object.`);
+  return {
+    horizon: numberOr(value.horizon, 0, `${path}.horizon`),
+    selected: value.selected === true,
+    forecastMonthlyRevenue: optionalArray(value.forecastMonthlyRevenue, 'forecastMonthlyRevenue', path, normalizeMonthlyForecast),
+    totalForecastRevenue: numberOr(value.totalForecastRevenue, 0, `${path}.totalForecastRevenue`),
+    averageMonthlyForecastRevenue: numberOr(value.averageMonthlyForecastRevenue, 0, `${path}.averageMonthlyForecastRevenue`),
+    evaluationHorizon: numberOr(value.evaluationHorizon, 0, `${path}.evaluationHorizon`),
+    evaluationAvailable: value.evaluationAvailable === true,
+    evaluationPeriodStart: nullableString(value.evaluationPeriodStart, `${path}.evaluationPeriodStart`),
+    evaluationPeriodEnd: nullableString(value.evaluationPeriodEnd, `${path}.evaluationPeriodEnd`),
+    metrics: normalizeMetrics(value.metrics, `${path}.metrics`),
+  };
+}
+
 export function normalizeRevenueRun(value: unknown, index: number): RevenueRun {
   const path = `forecasts.runs[${index}]`;
   if (!isRecord(value) || typeof value.id !== 'string' || !value.id) throw new Error(`${path} is missing a valid run ID.`);
@@ -219,7 +249,7 @@ export function normalizeRevenueRun(value: unknown, index: number): RevenueRun {
     historicalEndDate: nullableString(value.historicalEndDate, `${path}.historicalEndDate`),
     forecastHorizon: numberOr(value.forecastHorizon, 0, `${path}.forecastHorizon`),
     evaluationHorizon: numberOr(value.evaluationHorizon, 0, `${path}.evaluationHorizon`) || undefined,
-    minimumRequiredMonths: numberOr(value.minimumRequiredMonths, 4, `${path}.minimumRequiredMonths`),
+    minimumRequiredMonths: numberOr(value.minimumRequiredMonths, 3, `${path}.minimumRequiredMonths`),
     modelConfig,
     trainingObservationCount: numberOr(value.trainingObservationCount, 0, `${path}.trainingObservationCount`),
     testObservationCount: numberOr(value.testObservationCount, 0, `${path}.testObservationCount`),
@@ -232,6 +262,7 @@ export function normalizeRevenueRun(value: unknown, index: number): RevenueRun {
     dataLimitationWarning: nullableString(value.dataLimitationWarning, `${path}.dataLimitationWarning`),
     historicalEvaluationRecomputed: value.historicalEvaluationRecomputed === true,
     modelComparisons: optionalArray(value.modelComparisons, 'modelComparisons', path, normalizeComparison),
+    horizonComparisons: optionalArray(value.horizonComparisons, 'horizonComparisons', path, normalizeHorizonComparison),
     actualMonthlyRevenue: optionalArray(value.actualMonthlyRevenue, 'actualMonthlyRevenue', path, normalizeMonthlyActual),
     forecastMonthlyRevenue: optionalArray(value.forecastMonthlyRevenue, 'forecastMonthlyRevenue', path, normalizeMonthlyForecast),
     missingMonths: Array.isArray(value.missingMonths) ? value.missingMonths as string[] : [],
@@ -241,6 +272,7 @@ export function normalizeRevenueRun(value: unknown, index: number): RevenueRun {
       duplicatesExcluded: numberOr(value.sourceAudit.duplicatesExcluded, 0, 'sourceAudit.duplicatesExcluded'),
       linkedImportRowsExcluded: numberOr(value.sourceAudit.linkedImportRowsExcluded, 0, 'sourceAudit.linkedImportRowsExcluded'),
       workbookCopiesExcluded: numberOr(value.sourceAudit.workbookCopiesExcluded, 0, 'sourceAudit.workbookCopiesExcluded'),
+      workbookOnly: value.sourceAudit.workbookOnly === true,
     } : undefined,
     overlapMonthsUsingImportedOnly: Array.isArray(value.overlapMonthsUsingImportedOnly) ? value.overlapMonthsUsingImportedOnly as string[] : undefined,
     overlapSystemMonthsExcluded: numberOr(value.overlapSystemMonthsExcluded, 0, `${path}.overlapSystemMonthsExcluded`),

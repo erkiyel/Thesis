@@ -615,7 +615,7 @@ def main() -> None:
             elif action == "clean_sales_preview":
                 output = preview_cleaned_workbook(payload.get("excelBase64", ""))
             else:
-                output = forecast_revenue(payload.get("records", []), int(payload.get("horizon", 3)), payload.get("systemRevenue", []))
+                output = forecast_revenue(payload.get("records", []), int(payload.get("horizon", 1)), payload.get("systemRevenue", []))
         elif action == "preview":
             output = parse_excel(payload.get("excelBase64", ""))
         elif action == "forecast":
